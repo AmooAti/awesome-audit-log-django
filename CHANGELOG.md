@@ -21,6 +21,7 @@ Releases before 1.3.0 predate this file; see the git history for those.
 
 ### Changed
 
+- Added Python 3.15 and Django 6.1 support. Python 3.15 requires Django 6.1.3 or newer.
 - Audit snapshots now store decimals as exact strings, aware datetimes in UTC, JSON as
   structured data, and binary values as base64. Existing audit rows keep their original
   representation.

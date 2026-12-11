@@ -13,9 +13,15 @@ Configure the business models you want audited. The package creates their audit 
 
 ## Compatible With
 
-- **Django**: 5.0, 5.1, 5.2, 6.0
-- **Python**: 3.10, 3.11, 3.12, 3.13, 3.14
-- **Databases**: SQLite, PostgreSQL, MySQL
+| Django | Python |
+| --- | --- |
+| 5.0 | 3.10–3.12 |
+| 5.1 | 3.10–3.13. Python 3.13 requires Django 5.1.3 or newer. |
+| 5.2 LTS | 3.10–3.14. Python 3.14 requires Django 5.2.8 or newer. |
+| 6.0 | 3.12–3.14 |
+| 6.1 | 3.12–3.15. Python 3.15 requires Django 6.1.3 or newer. |
+
+- **Databases**: SQLite, PostgreSQL, and MySQL. Django 6.1 requires SQLite 3.37+, PostgreSQL 15+, or MySQL 8.4+, depending on the backend in use.
 - **Celery**: optional, for async logging
 
 ## Installation

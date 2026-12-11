@@ -8,6 +8,12 @@ from awesome_audit_log.context import get_request_ctx
 from tests.fixtures.testapp.models import Widget
 
 
+class AuditTestCommand(BaseCommand):
+    # Django's system checks may open other database aliases. These commands
+    # exercise audit context and only need the database allowed by the test case.
+    requires_system_checks = []
+
+
 class TestCommandContext(TestCase):
     """Test that command execution context is properly set and cleared."""
 
@@ -15,7 +21,7 @@ class TestCommandContext(TestCase):
         """Test that context is set during command execution and cleared after."""
         context_during_execution = None
 
-        class TestCommand(BaseCommand):
+        class TestCommand(AuditTestCommand):
             def handle(self, *args, **options):
                 nonlocal context_during_execution
                 context_during_execution = get_request_ctx()
@@ -31,7 +37,7 @@ class TestCommandContext(TestCase):
     def test_context_cleared_on_exception(self):
         """Test that context is cleared even when command raises an exception."""
 
-        class TestCommand(BaseCommand):
+        class TestCommand(AuditTestCommand):
             def handle(self, *args, **options):
                 raise ValueError("Test error")
 
@@ -46,7 +52,7 @@ class TestCommandContext(TestCase):
         """Test that context includes command name, route, and method."""
         context_during_execution = None
 
-        class TestCommand(BaseCommand):
+        class TestCommand(AuditTestCommand):
             def handle(self, *args, **options):
                 nonlocal context_during_execution
                 context_during_execution = get_request_ctx()
@@ -62,7 +68,7 @@ class TestCommandContext(TestCase):
         """Test that context includes command arguments while filtering system options."""
         context_during_execution = None
 
-        class TestCommand(BaseCommand):
+        class TestCommand(AuditTestCommand):
             def add_arguments(self, parser):
                 parser.add_argument("--my-option", type=str)
                 parser.add_argument("--flag", action="store_true")
@@ -83,7 +89,7 @@ class TestCommandContext(TestCase):
         """Test that context includes falsy command arguments (False, 0, empty collections)."""
         context_during_execution = None
 
-        class TestCommand(BaseCommand):
+        class TestCommand(AuditTestCommand):
             def add_arguments(self, parser):
                 parser.add_argument("--count", type=int)
                 parser.add_argument("--enabled", type=bool)
@@ -111,7 +117,7 @@ class TestCommandContext(TestCase):
         """Test that context includes system user from environment variables."""
         context_during_execution = None
 
-        class TestCommand(BaseCommand):
+        class TestCommand(AuditTestCommand):
             def handle(self, *args, **options):
                 nonlocal context_during_execution
                 context_during_execution = get_request_ctx()
@@ -146,7 +152,7 @@ class TestCommandAuditing(TransactionTestCase):
     def test_command_db_changes_are_audited(self):
         """Test that INSERT operations from commands are audited with full context."""
 
-        class CreateWidgetCommand(BaseCommand):
+        class CreateWidgetCommand(AuditTestCommand):
             help = "Create a test widget"
 
             def add_arguments(self, parser):
@@ -181,7 +187,7 @@ class TestCommandAuditing(TransactionTestCase):
         """Test that UPDATE operations from commands are audited with context."""
         widget = Widget.objects.create(name="original")
 
-        class UpdateWidgetCommand(BaseCommand):
+        class UpdateWidgetCommand(AuditTestCommand):
             def handle(self, *args, **options):
                 w = Widget.objects.get(name="original")
                 w.name = "updated_by_command"
@@ -201,7 +207,7 @@ class TestCommandAuditing(TransactionTestCase):
         widget = Widget.objects.create(name="to_delete")
         widget_pk = widget.pk
 
-        class DeleteWidgetCommand(BaseCommand):
+        class DeleteWidgetCommand(AuditTestCommand):
             def handle(self, *args, **options):
                 Widget.objects.get(name="to_delete").delete()
 

@@ -190,10 +190,9 @@ class CeleryEntryPointTestCase(TestCase):
     def test_audit_logging_task_is_skipped(self):
         """Test that insert_audit_log_async task doesn't capture its own context."""
         try:
-            from celery import Celery, signals
+            from celery import signals
             from awesome_audit_log.context import get_request_ctx
 
-            app = Celery("test")
             context_captured = []
 
             @signals.task_prerun.connect
@@ -201,11 +200,8 @@ class CeleryEntryPointTestCase(TestCase):
                 ctx = get_request_ctx()
                 context_captured.append(ctx)
 
-            @app.task(name="awesome_audit_log.tasks.insert_audit_log_async")
-            def dummy_audit_task():
-                pass
-
-            dummy_audit_task.apply()
+            with patch.object(insert_audit_log_async, "run", return_value=None):
+                insert_audit_log_async.apply(args=(Widget._meta.label, {}), throw=True)
 
             self.assertEqual(len(context_captured), 1)
             self.assertIsNone(context_captured[0])
