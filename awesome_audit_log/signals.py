@@ -1,11 +1,12 @@
 from datetime import datetime, timezone
 
-from django.db import models, transaction
+from django.db import models
 from django.db.models.signals import post_save, pre_delete, pre_save
 from django.dispatch import receiver
 
 from awesome_audit_log.conf import get_setting
-from awesome_audit_log.context import get_request_ctx
+from awesome_audit_log.context import audit_is_disabled, get_request_ctx
+from awesome_audit_log.db import resolve_business_alias, run_after_commit
 from awesome_audit_log.tasks import (
     CELERY_AVAILABLE,
     insert_audit_log_async,
@@ -13,13 +14,20 @@ from awesome_audit_log.tasks import (
     insert_audit_logs_async,
     insert_audit_logs_sync,
 )
-from awesome_audit_log.utils import diff_dicts, dumps, serialize_instance
+from awesome_audit_log.utils import (
+    diff_dicts,
+    dumps,
+    has_unserializable,
+    serialize_instance,
+)
 
 
 def _should_audit_model(model: models.Model) -> bool:
     if model._meta.app_label == "awesome_audit_log":
         return False
     if not get_setting("ENABLED"):
+        return False
+    if audit_is_disabled():
         return False
     models_opt_out = get_setting("NOT_AUDIT_MODELS")
     label = f"{model._meta.app_label}.{model._meta.model_name}"
@@ -31,13 +39,48 @@ def _should_audit_model(model: models.Model) -> bool:
     return label in set(models_opt or [])
 
 
+def _is_raw_fixture_load(raw: bool) -> bool:
+    return bool(raw) and get_setting("DISABLE_ON_RAW_SAVE")
+
+
+def _is_noop_update(
+    action: str, changes: dict, before: dict | None, after: dict
+) -> bool:
+    """Whether this row would record nothing and can be dropped.
+
+    Keyed off the action, not just dict emptiness: an insert has no ``before``
+    and a delete has no ``after``, so their diffs are not evidence about whether
+    anything happened. Both are events in their own right and are always
+    recorded, including a create that took every default.
+
+    A snapshot holding an unreadable field is not a no-op either -- the diff came
+    out empty because the values are unknown, and dropping the row would turn a
+    serialization failure into a missing row.
+
+    ROADMAP P3's ``force_log`` slots in as an early ``return False`` here, so it
+    stays a setting rather than a rewrite.
+    """
+    if action != "update" or changes:
+        return False
+    return not has_unserializable(before, after)
+
+
 @receiver(pre_save)
-def _audit_pre_save(sender, instance, **kwargs):
-    if not _should_audit_model(sender):
+def _audit_pre_save(sender, instance, using=None, raw=False, **kwargs):
+    if not _should_audit_model(sender) or _is_raw_fixture_load(raw):
         return
     if instance.pk:
+        # ``_base_manager``, not ``_default_manager``: the declared default is
+        # routinely filtered -- soft delete, tenant scope, ``is_active`` -- and a
+        # before-image it excludes comes back as DoesNotExist, which records the
+        # update as though every field had come from nothing.
+        #
+        # ``.using(alias)`` for the same reason bulk.py resolves the write alias:
+        # manager routing goes through ``db_for_read``, which under a
+        # read/write split would snapshot a replica.
+        alias = resolve_business_alias(sender, instance, using)
         try:
-            old = sender._default_manager.get(pk=instance.pk)
+            old = sender._base_manager.using(alias).get(pk=instance.pk)
             instance.__audit_before = serialize_instance(old)
         except sender.DoesNotExist:
             instance.__audit_before = None
@@ -46,28 +89,36 @@ def _audit_pre_save(sender, instance, **kwargs):
 
 
 @receiver(post_save)
-def _audit_post_save(sender, instance, created, **kwargs):
-    if not _should_audit_model(sender):
+def _audit_post_save(sender, instance, created, using=None, raw=False, **kwargs):
+    if not _should_audit_model(sender) or _is_raw_fixture_load(raw):
         return
 
     before = getattr(instance, "__audit_before", None)
     after = serialize_instance(instance)
+    action = "insert" if created else "update"
+    changes = diff_dicts(before, after)
+
+    if _is_noop_update(action, changes, before, after):
+        return
+
     payload = {
-        "action": "insert" if created else "update",
+        "action": action,
         "object_pk": str(instance.pk),
         "before": dumps(before),
         "after": dumps(after),
-        "changes": dumps(diff_dicts(before, after)),
+        "changes": dumps(changes),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
     payload = _complete_request_data(payload)
 
-    _insert_audit_log(sender, payload)
+    _insert_audit_log(
+        sender, payload, using=resolve_business_alias(sender, instance, using)
+    )
 
 
 @receiver(pre_delete)
-def _audit_pre_delete(sender, instance, **kwargs):
+def _audit_pre_delete(sender, instance, using=None, **kwargs):
     if not _should_audit_model(sender):
         return
     before = serialize_instance(instance)
@@ -84,45 +135,54 @@ def _audit_pre_delete(sender, instance, **kwargs):
 
     payload = _complete_request_data(payload)
 
-    _insert_audit_log(sender, payload)
+    _insert_audit_log(
+        sender, payload, using=resolve_business_alias(sender, instance, using)
+    )
 
 
-def _insert_audit_log(sender: models.Model, payload: dict[str, str]) -> None:
+def _insert_audit_log(
+    sender: models.Model, payload: dict[str, str], *, using=None
+) -> None:
     """
     Insert audit log either synchronously or asynchronously based on settings.
 
     Args:
         sender: Django model class
         payload: Audit log data dictionary
+        using: alias the audited change was written on, not the audit alias
     """
     model_path = f"{sender._meta.app_label}.{sender._meta.model_name}"
+    alias = resolve_business_alias(sender, using=using)
 
     if get_setting("ASYNC") and CELERY_AVAILABLE:
-        _dispatch_on_commit(lambda: insert_audit_log_async.delay(model_path, payload))
+        # Deferred so a rolled-back change is never queued for logging.
+        run_after_commit(
+            lambda: insert_audit_log_async.delay(model_path, payload),
+            using=alias,
+            target=f"{sender._meta.db_table}_log (enqueue)",
+        )
     else:
-        insert_audit_log_sync(sender, payload)
+        insert_audit_log_sync(sender, payload, using=alias)
 
 
-def _insert_audit_logs(sender: models.Model, payloads: list[dict]) -> None:
+def _insert_audit_logs(
+    sender: models.Model, payloads: list[dict], *, using=None
+) -> None:
     """Insert a batch of audit rows for one bulk operation in a single write."""
     if not payloads:
         return
 
     model_path = f"{sender._meta.app_label}.{sender._meta.model_name}"
+    alias = resolve_business_alias(sender, using=using)
 
     if get_setting("ASYNC") and CELERY_AVAILABLE:
-        _dispatch_on_commit(lambda: insert_audit_logs_async.delay(model_path, payloads))
+        run_after_commit(
+            lambda: insert_audit_logs_async.delay(model_path, payloads),
+            using=alias,
+            target=f"{sender._meta.db_table}_log (enqueue)",
+        )
     else:
-        insert_audit_logs_sync(sender, payloads)
-
-
-def _dispatch_on_commit(fn) -> None:
-    """Run ``fn`` after the surrounding transaction commits (or now, if none),
-    so a rolled-back change is never logged."""
-    if transaction.get_connection().in_atomic_block:
-        transaction.on_commit(fn)
-    else:
-        fn()
+        insert_audit_logs_sync(sender, payloads, using=alias)
 
 
 def _complete_request_data(payload: dict[str, str]):

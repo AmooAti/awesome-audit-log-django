@@ -1,0 +1,10 @@
+[
+  {
+    "model": "tests_testapp.widget",
+    "pk": 1,
+    "fields": {
+      "name": "from-fixture",
+      "qty": 7
+    }
+  }
+]

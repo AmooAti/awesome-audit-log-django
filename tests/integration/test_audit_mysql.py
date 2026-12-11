@@ -1,19 +1,18 @@
-import pytest
-from django.db import connections
-from django.test import TransactionTestCase, override_settings
+from unittest.mock import patch
 
-from tests.helpers import fetch_logs_for
-from tests.fixtures.testapp.models import Category, Widget
+from django.db import connections, transaction
+from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
+
+from awesome_audit_log import bulk
+from awesome_audit_log.bulk import audited_bulk_create
+from tests.helpers import fetch_logs_for, require_database
+from tests.fixtures.testapp.models import Category, UpsertWidget, Widget
 from tests.config.settings import AWESOME_AUDIT_LOG
 
-mysqlclient_installed = True
-try:
-    import MySQLdb  # noqa: F401
-except Exception:
-    mysqlclient_installed = False
+require_database("mysql")
 
 
-@pytest.mark.skipif(not mysqlclient_installed, reason="mysqlclient not installed")
 @override_settings(AWESOME_AUDIT_LOG={**AWESOME_AUDIT_LOG, "DATABASE_ALIAS": "mysql"})
 class TestAuditMySQL(TransactionTestCase):
     reset_sequences = True
@@ -60,6 +59,84 @@ class TestAuditMySQL(TransactionTestCase):
         self.assertEqual(last["object_pk"], str(w.pk))
         self.assertIn("qty", last["after"])
         self.assertEqual(last["after"]["qty"], 1)
+
+    def test_bulk_create_recovers_generated_keys_from_the_write_database(self):
+        self.assertFalse(connections["mysql"].features.can_return_rows_from_bulk_insert)
+        widgets = [UpsertWidget(code="z"), UpsertWidget(code="a")]
+
+        audited_bulk_create(UpsertWidget.objects.using("mysql"), widgets)
+
+        stored = dict(UpsertWidget.objects.using("mysql").values_list("code", "pk"))
+        logs = fetch_logs_for("upsert_widget")
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(
+            {row["after"]["code"]: row["object_pk"] for row in logs},
+            {code: str(pk) for code, pk in stored.items()},
+        )
+        self.assertTrue(all(widget.pk is None for widget in widgets))
+
+    def test_bulk_create_with_explicit_keys_does_not_refetch(self):
+        with CaptureQueriesContext(connections["mysql"]) as captured:
+            Widget.audited_objects.using("mysql").bulk_create(
+                [Widget(pk=77, name="explicit")]
+            )
+
+        self.assertFalse(any("SELECT" in query["sql"] for query in captured))
+        self.assertEqual([row["object_pk"] for row in fetch_logs_for("widget")], ["77"])
+
+    def test_bulk_create_refuses_unidentifiable_batch_before_writing(self):
+        with self.assertRaisesRegex(
+            NotImplementedError, "Supply explicit primary keys"
+        ):
+            Widget.audited_objects.using("mysql").bulk_create(
+                [Widget(pk=77, name="explicit"), Widget(name="generated")]
+            )
+
+        self.assertFalse(Widget.objects.using("mysql").exists())
+        self.assertEqual(fetch_logs_for("widget"), [])
+
+    def test_bulk_create_rolls_back_when_recovery_cannot_identify_the_insert(self):
+        widgets = UpsertWidget.objects.using("mysql")
+        with (
+            patch.object(bulk, "_fetch_instances_by_unique_key", return_value={}),
+            self.assertRaisesRegex(RuntimeError, "The insert was rolled back"),
+        ):
+            audited_bulk_create(widgets, [UpsertWidget(code="missing from refetch")])
+
+        self.assertFalse(widgets.exists())
+        self.assertEqual(fetch_logs_for("upsert_widget"), [])
+
+    def test_ignore_conflicts_audits_the_actual_insert_on_commit(self):
+        widgets = UpsertWidget.objects.using("mysql")
+        widgets.bulk_create([UpsertWidget(code="existing", qty=30)])
+        first = UpsertWidget(code="new", qty=10)
+        attempts = [
+            UpsertWidget(code="existing"),
+            first,
+            UpsertWidget(code="new", qty=20),
+        ]
+        with transaction.atomic(using="mysql"):
+            audited_bulk_create(widgets, attempts, ignore_conflicts=True)
+            self.assertEqual(fetch_logs_for("upsert_widget"), [])
+
+        stored = widgets.get(code="new")
+        logs = fetch_logs_for("upsert_widget")
+        self.assertEqual(widgets.count(), 2)
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["object_pk"], str(stored.pk))
+        self.assertEqual(logs[0]["after"]["qty"], 10)
+        self.assertIsNone(first.pk)
+
+    def test_recovered_bulk_create_does_not_create_an_audit_table_on_rollback(self):
+        widgets = UpsertWidget.objects.using("mysql")
+        with transaction.atomic(using="mysql"):
+            audited_bulk_create(widgets, [UpsertWidget(code="rolled back")])
+            transaction.set_rollback(True, using="mysql")
+
+        self.assertFalse(widgets.exists())
+        self.assertNotIn(
+            "upsert_widget_log", connections["mysql"].introspection.table_names()
+        )
 
     def test_update_and_delete_logged(self):
         w = Widget.objects.create(name="B", qty=2)

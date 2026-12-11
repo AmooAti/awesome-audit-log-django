@@ -25,6 +25,13 @@ DEFAULTS = {
     # rows per chunk when the bulk helpers snapshot and refetch a large queryset.
     # None derives it from the backend's placeholder limit.
     "BULK_CHUNK_SIZE": None,
+    # skip logging when Django reports raw=True (loaddata / fixture loading).
+    # Fixture loading is not a user action.
+    "DISABLE_ON_RAW_SAVE": True,
+    # an audit write that fails after the audited transaction has committed is
+    # logged with its traceback instead of being raised at the call site, so it
+    # cannot cancel the application's own later on_commit() callbacks.
+    "ON_COMMIT_ROBUST": True,
 }
 
 

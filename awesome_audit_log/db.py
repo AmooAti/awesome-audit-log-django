@@ -1,7 +1,7 @@
 import logging
 from abc import ABC, abstractmethod
 
-from django.db import connections, models, transaction
+from django.db import connections, models, router, transaction
 from django.db.utils import ConnectionDoesNotExist, OperationalError
 
 from awesome_audit_log.conf import get_setting
@@ -27,6 +27,83 @@ def reset_table_cache() -> None:
     """Forget every cached table and vendor resolution."""
     _TABLE_CACHE.clear()
     _VENDOR_CACHE.clear()
+
+
+def resolve_business_alias(model: models.Model, instance=None, using=None) -> str:
+    """Alias the audited change itself was written on.
+
+    Deliberately not the audit alias: the only question a deferral has to answer is
+    "did the change I am about to log actually commit?".
+    Only the connection that carried the change knows.
+    """
+    if using:
+        return using
+    if instance is not None and instance._state.db:
+        return instance._state.db
+    return router.db_for_write(model)
+
+
+def run_after_commit(fn, using: str, *, target: str = "audit log", robust=None) -> None:
+    """Run ``fn`` once the change on ``using`` has committed.
+
+    ``using`` is mandatory on purpose. ``transaction.get_connection()`` and
+    ``transaction.on_commit()`` both fall back to the ``default`` alias, so a
+    bare call answers for -- and registers against -- the wrong connection the
+    moment the audited model lives anywhere else.
+
+    ``target`` only names the audit stream in the log line an ON_COMMIT_ROBUST
+    failure produces; it never affects where anything is written.
+
+    ``robust`` defaults to the ON_COMMIT_ROBUST setting. A caller passes False
+    only when it has better error handling of its own than a log line -- the
+    Celery tasks retry, and there are no application on_commit() callbacks to
+    protect inside a worker.
+    """
+    if get_setting("ON_COMMIT_ROBUST") if robust is None else robust:
+        fn = _log_instead_of_raising(fn, target)
+    if transaction.get_connection(using=using).in_atomic_block:
+        transaction.on_commit(fn, using=using)
+    else:
+        fn()
+
+
+def _log_instead_of_raising(fn, target: str):
+    """Wrap ``fn`` so an audit failure is logged with its traceback, not raised.
+
+    Both branches of run_after_commit() are wrapped, not only the deferred one.
+    Django's ``on_commit(robust=True)`` covers the deferred branch alone, and a
+    setting honoured in one branch means identical code raises or does not
+    depending on whether a transaction happened to be open.
+
+    Propagating cannot fail closed: by the time either branch runs, the audited
+    change has committed. It buys a traceback at a call site whose own work
+    succeeded, and it costs every later on_commit() callback the application
+    registered -- cache invalidation, outbound mail, webhooks -- which an audit
+    write has no business cancelling.
+
+    Every exception is covered, not a chosen subset. The same defect carries a
+    different class per vendor -- a missing table is an OperationalError on
+    SQLite and a ProgrammingError on PostgreSQL and MySQL -- so swallowing one
+    class and propagating another would make one bug loud on some backends and
+    quiet on others. This is not silence: it is ERROR with the traceback, the
+    table that lost the row, and the setting that changes the behaviour.
+    """
+
+    def run():
+        try:
+            fn()
+        except Exception:
+            logger.exception(
+                "Audit write to %s failed after the audited change committed. The "
+                "change stands; this audit row is lost and will not be retried. If "
+                "this repeats, the audit trail has a hole in it -- check the audit "
+                "database and the log table's schema. Set "
+                "AWESOME_AUDIT_LOG['ON_COMMIT_ROBUST'] = False to raise at the call "
+                "site instead; it cannot roll the change back either way.",
+                target,
+            )
+
+    return run
 
 
 def _exception_chain(exc: BaseException):
@@ -384,12 +461,17 @@ class AuditDatabaseManager:
         _TABLE_CACHE.add(key)
         return log_table
 
-    def insert_log_row(self, model: models.Model, payload: dict):
-        self.insert_log_rows(model, [payload])
+    def insert_log_row(
+        self, model: models.Model, payload: dict, *, using=None, robust=None
+    ):
+        self.insert_log_rows(model, [payload], using=using, robust=robust)
 
-    def insert_log_rows(self, model: models.Model, payloads: list[dict]):
-        """Insert one or more audit rows for ``model`` in as few statements as
-        the backend's parameter limit allows, after the current tx commits."""
+    def insert_log_rows(
+        self, model: models.Model, payloads: list[dict], *, using=None, robust=None
+    ):
+        """Insert one or more audit rows for ``model`` in as few statements as the
+        backend's parameter limit allows, after the transaction that carried the
+        change commits. ``using`` is that change's alias, not the audit alias."""
         if not payloads:
             return
 
@@ -399,14 +481,15 @@ class AuditDatabaseManager:
 
         log_table = f"{model._meta.db_table}_log"
 
-        # make sure we only write after the main tx commits
         def _do_insert():
             self._write_rows(log_table, payloads)
 
-        if transaction.get_connection().in_atomic_block:
-            transaction.on_commit(_do_insert)
-        else:
-            _do_insert()
+        run_after_commit(
+            _do_insert,
+            using=resolve_business_alias(model, using=using),
+            target=log_table,
+            robust=robust,
+        )
 
     def _write_rows(self, log_table: str, payloads: list[dict]):
         connection = self._connection

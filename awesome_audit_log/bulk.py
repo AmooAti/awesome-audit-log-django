@@ -1,35 +1,69 @@
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from datetime import datetime, timezone
 from typing import Iterable, Iterator
 
-from django.db import connections, models, router
+from django.db import (
+    IntegrityError,
+    NotSupportedError,
+    connections,
+    models,
+    router,
+    transaction,
+)
 from django.db.models import Q
 
 from awesome_audit_log.conf import get_setting
-from awesome_audit_log.db import AuditDatabaseManager
+from awesome_audit_log.db import AuditDatabaseManager, _exception_chain, _sqlstate
 from awesome_audit_log.signals import (
     _complete_request_data,
     _insert_audit_logs,
     _should_audit_model,
 )
-from awesome_audit_log.utils import diff_dicts, dumps, serialize_instance
+from awesome_audit_log.utils import (
+    diff_dicts,
+    dumps,
+    has_unserializable,
+    serialize_instance,
+)
 
 logger = logging.getLogger(__name__)
 
-_audit_disabled = ContextVar("awesome_audit_log_bulk_audit_disabled", default=False)
+# Re-entrancy guard, *not* an off switch. It is set only while an audited helper
+# is inside the raw bulk call it wraps, so AuditedBulkQuerySetMixin does not
+# route that call straight back into the helper it came from. To turn auditing
+# off for a block of code, use context.disable_audit(), which is a different
+# question with a different answer -- it suppresses the logging too, and this
+# never does.
+_inside_bulk_helper = ContextVar("awesome_audit_log_inside_bulk_helper", default=False)
 
 
 def audited_bulk_create(manager_or_queryset, objs, **kwargs):
     objs = list(objs)
     model = manager_or_queryset.model
-    audited = _should_audit_model(model)
-    upsert = bool(kwargs.get("update_conflicts"))
+    if not objs or not _should_audit_model(model):
+        return _bulk_insert(manager_or_queryset, objs, **kwargs)
 
-    unique_fields = []
-    existing_by_key = {}
-    if audited and upsert:
+    using = _write_alias(manager_or_queryset)
+    if isinstance(manager_or_queryset, models.Manager):
+        target = manager_or_queryset.db_manager(using)
+    else:
+        target = manager_or_queryset.using(using)
+    connection = connections[using]
+    if kwargs.get("ignore_conflicts"):
+        if kwargs.get("update_conflicts"):
+            raise ValueError(
+                "ignore_conflicts and update_conflicts are mutually exclusive."
+            )
+        if not connection.features.supports_ignore_conflicts:
+            raise NotSupportedError(
+                "This database backend does not support ignoring conflicts."
+            )
+        return _bulk_create_with_recovery(target, objs, using=using, **kwargs)
+
+    if kwargs.get("update_conflicts"):
         # An upsert updates some of the rows it is handed. Which ones can only be told
         # from the state that existed *before* the statement ran.
         unique_fields = _resolve_unique_fields(model, kwargs.get("unique_fields"))
@@ -37,33 +71,161 @@ def audited_bulk_create(manager_or_queryset, objs, **kwargs):
             model,
             objs,
             unique_fields,
-            using=_write_alias(manager_or_queryset),
+            using=using,
         )
 
-    with _disable_nested_bulk_audit():
-        created = manager_or_queryset.bulk_create(objs, **kwargs)
-
-    if not audited:
-        return created
-
-    if upsert:
+        created = _bulk_insert(target, objs, **kwargs)
         _log_bulk_upsert(
             model,
             created,
             unique_fields,
             existing_by_key,
             update_fields=kwargs.get("update_fields"),
+            using=using,
         )
-    else:
-        _log_bulk_create(model, created)
+        return created
+
+    if any(not _known_primary_key(obj) for obj in objs):
+        return _bulk_create_with_recovery(target, objs, using=using, **kwargs)
+
+    created = _bulk_insert(target, objs, **kwargs)
+    _log_bulk_create(model, created, using=using)
     return created
+
+
+def _bulk_insert(target, objs, **kwargs):
+    with _mark_inside_bulk_helper():
+        return target.bulk_create(objs, **kwargs)
+
+
+def _known_primary_key(obj: models.Model) -> bool:
+    pk = obj.pk
+    values = pk if isinstance(pk, tuple) else (pk,)
+    return all(
+        value is not None and not hasattr(value, "resolve_expression")
+        for value in values
+    )
+
+
+def _bulk_create_with_recovery(
+    target, objs, *, using, ignore_conflicts=False, **kwargs
+):
+    model = target.model
+    connection = connections[using]
+    missing_keys = [obj for obj in objs if not _known_primary_key(obj)]
+    recovery_fields = []
+    if missing_keys and not connection.features.can_return_rows_from_bulk_insert:
+        recovery_fields = _bulk_create_recovery_fields(model, missing_keys)
+
+    # Refetch before releasing the insert transaction. If an inserted row cannot be
+    # identified, roll back the business insert rather than leave it unaudited.
+    with transaction.atomic(using=using):
+        if ignore_conflicts:
+            inserted = _insert_ignoring_conflicts(target, objs, connection, **kwargs)
+            result = objs
+        else:
+            inserted = result = _bulk_insert(target, objs, **kwargs)
+
+        missing_keys = [obj for obj in inserted if not _known_primary_key(obj)]
+        if missing_keys:
+            if not recovery_fields:
+                raise RuntimeError(
+                    f"{model._meta.label}: bulk_create did not return a primary key."
+                )
+            recovered = _fetch_instances_by_unique_key(
+                model, missing_keys, recovery_fields, using=using
+            )
+            if len(recovered) != len(missing_keys) or any(
+                _unique_key(obj, recovery_fields) not in recovered
+                for obj in missing_keys
+            ):
+                raise RuntimeError(
+                    f"{model._meta.label}: could not match every bulk-created row by its "
+                    "unique key. The insert was rolled back. Supply explicit primary keys "
+                    "or use individual audited saves."
+                )
+            inserted = [
+                obj
+                if _known_primary_key(obj)
+                else recovered[_unique_key(obj, recovery_fields)]
+                for obj in inserted
+            ]
+        _log_bulk_create(model, inserted, using=using)
+    return result
+
+
+def _bulk_create_recovery_fields(model, objs) -> list:
+    opts = model._meta
+    candidate_keys = [
+        (field.name,)
+        for field in opts.concrete_fields
+        if field.unique and not field.primary_key
+    ]
+    candidate_keys.extend(opts.unique_together)
+    candidate_keys.extend(
+        constraint.fields
+        for constraint in opts.total_unique_constraints
+        if not (constraint.deferrable or constraint.include or constraint.opclasses)
+        and constraint.nulls_distinct is None
+    )
+    for names in candidate_keys:
+        fields = [opts.get_field(name) for name in names]
+        if all(not field.generated for field in fields) and all(
+            _unique_key(obj, fields) is not None for obj in objs
+        ):
+            return fields
+    raise NotImplementedError(
+        f"{opts.label}: audited bulk_create cannot identify inserted rows on this "
+        "database. Supply explicit primary keys, populate a unique key on every "
+        "object, or use individual audited saves."
+    )
+
+
+def _insert_ignoring_conflicts(target, objs, connection, **kwargs) -> list:
+    inserted = []
+    # Django inserts explicit PKs first. Per-row savepoints let the database decide
+    # which rows conflict, including conflicts with another writer or a prior input.
+    for obj in sorted(objs, key=lambda obj: not _known_primary_key(obj)):
+        # Django leaves generated PKs unset in the result of ignore_conflicts.
+        candidate = obj if _known_primary_key(obj) else copy(obj)
+        try:
+            with transaction.atomic(using=connection.alias):
+                _bulk_insert(target, [candidate], **kwargs)
+        except IntegrityError as exc:
+            if not _is_insert_conflict(exc, connection.vendor):
+                raise
+        else:
+            inserted.append(candidate)
+    return inserted
+
+
+def _is_insert_conflict(exc: IntegrityError, vendor: str) -> bool:
+    if vendor == "postgresql":
+        return any(
+            _sqlstate(error) in {"23505", "23P01"} for error in _exception_chain(exc)
+        )
+    if vendor == "mysql":
+        return any(
+            error.args and error.args[0] == 1062 for error in _exception_chain(exc)
+        )
+    if vendor == "sqlite":
+        return any(
+            getattr(error, "sqlite_errorcode", None) in {1555, 2067, 2579}
+            # Python 3.10 does not expose SQLite's extended result code.
+            or (
+                not hasattr(error, "sqlite_errorcode")
+                and str(error).startswith("UNIQUE constraint failed:")
+            )
+            for error in _exception_chain(exc)
+        )
+    return False
 
 
 def audited_bulk_update(manager_or_queryset, objs, fields, **kwargs):
     objs = list(objs)
 
     if not _should_audit_model(manager_or_queryset.model):
-        with _disable_nested_bulk_audit():
+        with _mark_inside_bulk_helper():
             return manager_or_queryset.bulk_update(objs, fields, **kwargs)
 
     using = _write_alias(manager_or_queryset)
@@ -72,20 +234,21 @@ def audited_bulk_update(manager_or_queryset, objs, fields, **kwargs):
         objs,
         using=using,
     )
-    with _disable_nested_bulk_audit():
+    with _mark_inside_bulk_helper():
         count = manager_or_queryset.bulk_update(objs, fields, **kwargs)
     _log_bulk_update(
         manager_or_queryset.model,
         objs,
         old_instances,
         updated_fields=fields,
+        using=using,
     )
     return count
 
 
 def audited_queryset_update(queryset, **kwargs):
     if not _should_audit_model(queryset.model):
-        with _disable_nested_bulk_audit():
+        with _mark_inside_bulk_helper():
             return queryset.update(**kwargs)
 
     using = _write_alias(queryset)
@@ -94,7 +257,7 @@ def audited_queryset_update(queryset, **kwargs):
 
     # The UPDATE stays a single statement on purpose: splitting it would re-apply F()
     # expressions to rows that later chunks match again.
-    with _disable_nested_bulk_audit():
+    with _mark_inside_bulk_helper():
         count = queryset.update(**kwargs)
 
     _log_queryset_update(
@@ -108,17 +271,17 @@ def audited_queryset_update(queryset, **kwargs):
 
 class AuditedBulkQuerySetMixin:
     def bulk_create(self, objs, **kwargs):
-        if _audit_disabled.get():
+        if _inside_bulk_helper.get():
             return super().bulk_create(objs, **kwargs)
         return audited_bulk_create(self, objs, **kwargs)
 
     def bulk_update(self, objs, fields, **kwargs):
-        if _audit_disabled.get():
+        if _inside_bulk_helper.get():
             return super().bulk_update(objs, fields, **kwargs)
         return audited_bulk_update(self, objs, fields, **kwargs)
 
     def update(self, **kwargs):
-        if _audit_disabled.get():
+        if _inside_bulk_helper.get():
             return super().update(**kwargs)
         return audited_queryset_update(self, **kwargs)
 
@@ -128,12 +291,12 @@ class AuditedBulkQuerySet(AuditedBulkQuerySetMixin, models.QuerySet):
 
 
 @contextmanager
-def _disable_nested_bulk_audit():
-    token = _audit_disabled.set(True)
+def _mark_inside_bulk_helper():
+    token = _inside_bulk_helper.set(True)
     try:
         yield
     finally:
-        _audit_disabled.reset(token)
+        _inside_bulk_helper.reset(token)
 
 
 def _write_alias(manager_or_queryset) -> str:
@@ -181,7 +344,10 @@ def _resolve_unique_fields(model: type[models.Model], unique_fields) -> list:
 def _unique_key(instance: models.Model, fields: Iterable) -> tuple | None:
     key = []
     for field in fields:
-        value = field.get_prep_value(getattr(instance, field.attname))
+        value = getattr(instance, field.attname)
+        if hasattr(value, "resolve_expression"):
+            return None
+        value = field.get_prep_value(value)
         if value is None:
             # A NULL never collides with anything, so such a row cannot be an update.
             return None
@@ -299,21 +465,13 @@ def _update_payload(pk, before: dict | None, after: dict | None, changes: dict) 
 
 
 def _log_bulk_create(
-    model: type[models.Model], instances: Iterable[models.Model]
+    model: type[models.Model],
+    instances: Iterable[models.Model],
+    *,
+    using: str | None = None,
 ) -> None:
-    if not _should_audit_model(model):
-        return
-
-    payloads = []
-    skipped_without_pk = 0
-    for instance in instances:
-        if instance.pk is None:
-            skipped_without_pk += 1
-            continue
-        payloads.append(_insert_payload(instance))
-
-    _warn_skipped_without_pk(model, skipped_without_pk)
-    _insert_audit_logs(model, payloads)
+    payloads = [_insert_payload(instance) for instance in instances]
+    _insert_audit_logs(model, payloads, using=using)
 
 
 def _log_bulk_upsert(
@@ -322,6 +480,8 @@ def _log_bulk_upsert(
     unique_fields: list,
     existing_by_key: dict,
     update_fields: Iterable[str] | None = None,
+    *,
+    using: str | None = None,
 ) -> None:
     if not _should_audit_model(model):
         return
@@ -355,12 +515,12 @@ def _log_bulk_upsert(
             }
         )
         changes = diff_dicts(before, after)
-        if not changes:
+        if _records_nothing(changes, before, after):
             continue
         payloads.append(_update_payload(existing.pk, before, after, changes))
 
     _warn_skipped_without_pk(model, skipped_without_pk)
-    _insert_audit_logs(model, payloads)
+    _insert_audit_logs(model, payloads, using=using)
 
 
 def _log_bulk_update(
@@ -368,6 +528,8 @@ def _log_bulk_update(
     instances: Iterable[models.Model],
     old_instances: Iterable[models.Model | None],
     updated_fields: Iterable[str] | None = None,
+    *,
+    using: str | None = None,
 ) -> None:
     if not _should_audit_model(model):
         return
@@ -405,12 +567,12 @@ def _log_bulk_update(
                 k: v for k, v in (changes or {}).items() if k in updated_attnames
             }
 
-        if not changes:
+        if _records_nothing(changes, before, after):
             continue
 
         payloads.append(_update_payload(instance.pk, before, after, changes))
 
-    _insert_audit_logs(model, payloads)
+    _insert_audit_logs(model, payloads, using=using)
 
 
 def _log_queryset_update(
@@ -437,11 +599,20 @@ def _log_queryset_update(
         for pk, before in chunk:
             after = after_map.get(str(pk))
             changes = diff_dicts(before, after)
-            if not changes:
+            if _records_nothing(changes, before, after):
                 continue
             payloads.append(_update_payload(pk, before, after, changes))
 
-        _insert_audit_logs(model, payloads)
+        _insert_audit_logs(model, payloads, using=using)
+
+
+def _records_nothing(changes: dict, before: dict | None, after: dict | None) -> bool:
+    # These helpers only ever build ``update`` rows, so an empty diff really does
+    # mean nothing happened -- unless a field could not be read, in which case the
+    # diff is empty because the values are unknown and dropping the row would turn
+    # a serialization failure into a missing one. Mirrors _is_noop_update() in
+    # signals.py, which has the action to weigh as well.
+    return not changes and not has_unserializable(before, after)
 
 
 def _warn_skipped_without_pk(model: type[models.Model], skipped: int) -> None:
