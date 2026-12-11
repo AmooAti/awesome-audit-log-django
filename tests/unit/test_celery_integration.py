@@ -57,7 +57,7 @@ class CeleryIntegrationTestCase(TestCase):
     def test_sync_logging_when_async_disabled(self, mock_sync, mock_async):
         """Test that sync logging is used when async is disabled."""
         _insert_audit_log(self.model, self.payload)
-        mock_sync.assert_called_once_with(self.model, self.payload)
+        mock_sync.assert_called_once_with(self.model, self.payload, using="default")
         mock_async.delay.assert_not_called()
 
     @override_settings(AWESOME_AUDIT_LOG={"ASYNC": True})
@@ -67,7 +67,7 @@ class CeleryIntegrationTestCase(TestCase):
         """Test that sync logging is used when Celery is not available."""
         with patch("awesome_audit_log.signals.CELERY_AVAILABLE", False):
             _insert_audit_log(self.model, self.payload)
-            mock_sync.assert_called_once_with(self.model, self.payload)
+            mock_sync.assert_called_once_with(self.model, self.payload, using="default")
             mock_async.delay.assert_not_called()
 
     @patch("awesome_audit_log.db.AuditDatabaseManager")
@@ -76,10 +76,12 @@ class CeleryIntegrationTestCase(TestCase):
         mock_instance = MagicMock()
         mock_audit_manager.return_value = mock_instance
 
-        insert_audit_log_sync(self.model, self.payload)
+        insert_audit_log_sync(self.model, self.payload, using="default")
 
         mock_audit_manager.assert_called_once()
-        mock_instance.insert_log_row.assert_called_once_with(self.model, self.payload)
+        mock_instance.insert_log_row.assert_called_once_with(
+            self.model, self.payload, using="default"
+        )
 
     @patch("awesome_audit_log.tasks.apps.get_model")
     @patch("awesome_audit_log.db.AuditDatabaseManager")
@@ -94,7 +96,12 @@ class CeleryIntegrationTestCase(TestCase):
 
         mock_get_model.assert_called_once_with("tests_testapp", "widget")
         mock_audit_manager.assert_called_once()
-        mock_instance.insert_log_row.assert_called_once_with(mock_model, self.payload)
+        # The worker runs after the business commit, so it has no alias to defer on.
+        # robust=False so a failed insert reaches the task and its retry fires,
+        # rather than being logged and reported as a success.
+        mock_instance.insert_log_row.assert_called_once_with(
+            mock_model, self.payload, robust=False
+        )
 
     @patch("awesome_audit_log.tasks.insert_audit_log_async.retry")
     @patch("awesome_audit_log.tasks.apps.get_model")

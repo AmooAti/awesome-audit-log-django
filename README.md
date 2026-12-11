@@ -9,6 +9,8 @@ Django audit logging that writes each model's history to its own `<table>_log` t
 
 A per-model log table (instead of one shared audit table) keeps writes cheap, makes per-model queries fast, and lets you truncate or archive a single model's history in isolation. Logs can live in your default database or a dedicated one.
 
+Configure the business models you want audited. The package creates their audit tables automatically when it first needs to write an audit record.
+
 ## Compatible With
 
 - **Django**: 5.0, 5.1, 5.2, 6.0
@@ -60,8 +62,60 @@ AWESOME_AUDIT_LOG = {
     # None derives it from the backend's placeholder limit: 500 on PostgreSQL/MySQL,
     # ~70 on SQLite.
     "BULK_CHUNK_SIZE": None,
+    # Skip logging when Django reports raw=True, i.e. during `loaddata`
+    "DISABLE_ON_RAW_SAVE": True,
+    # Log a failed audit write instead of raising it at the call site
+    "ON_COMMIT_ROBUST": True,
 }
 ```
+
+## What Gets Logged
+
+A row is written for every create and every delete, and for an update **only when
+something actually changed**. Re-saving an instance you did not modify writes
+nothing — the `before` snapshot and the `after` snapshot compare equal, and a row
+recording no change is noise. Creates and deletes are never judged this way: a
+create has no `before` and a delete has no `after`, so both are recorded even
+when their diff is empty, including a create that took every field default.
+
+Fixture loading is not a user action. Django flags it with `raw=True`, and
+`DISABLE_ON_RAW_SAVE` (on by default) skips it, so `loaddata` no longer fills the
+log with changes nobody made. Set it to `False` to log fixture loads as ordinary
+inserts.
+
+The `before` snapshot is read through the model's `_base_manager`, not its
+`_default_manager`. A filtered default manager — soft delete, tenant scoping, an
+`is_active` flag — would hide the very row being updated, and the update would be
+recorded with `before: null` and every field appearing to come from nothing,
+which is indistinguishable from a creation.
+
+### Turning auditing off for a block
+
+Data migrations, backfills and imports are not user actions either:
+
+```python
+from awesome_audit_log import disable_audit
+
+with disable_audit():
+    Order.objects.filter(legacy=True).delete()
+    audited_bulk_update(Order.objects, orders, fields=["status"])
+```
+
+It suppresses the save/delete receivers and the bulk helpers alike, and the
+writes themselves still happen — only the logging is skipped. It is backed by a
+`ContextVar`, so it nests, it restores on the way out even if the block raises,
+and one thread or asyncio task cannot switch auditing off underneath another.
+
+### When a field cannot be serialized
+
+If serializing a field raises, the value is **not** recorded as `null` — a
+failure stored as null is indistinguishable from a field genuinely set to NULL,
+and against a previous real value it would manufacture a change to null that
+never happened. The field is stored as an explicit marker
+(`"<unserializable: ValueError: ...>"`), the exception is logged at `ERROR` with
+the model, field name and primary key, and the field is **left out of `changes`**
+— whether it changed is unknown, and neither answer would be honest. The row is
+still written even if that leaves the diff empty.
 
 ## Table Resolution
 
@@ -86,6 +140,83 @@ reset_table_cache()
 
 Recovery is automatic even if you forget (the next write recreates the table), but
 clearing keeps the behaviour explicit.
+
+## Transactions and Multiple Databases
+
+An audit row is written only after the transaction that carried the change commits.
+The deferral follows the connection the audited model was actually written on — the
+alias Django passes to its signals, the instance's own `_state.db`, or `db_for_write()`
+— **not** `DATABASE_ALIAS`. A change made on a non-default alias, whether through an
+explicit `.using("other")` or a database router, is therefore logged when *that*
+connection commits, and a rollback there leaves nothing behind. Writes made outside
+any transaction are logged immediately.
+
+The audit insert is not part of the audited transaction, and cannot be: it runs from
+an `on_commit` hook, which is what makes a rolled-back change unloggable. The
+consequence is that the two writes are not atomic with each other. If the process
+dies between the commit and the audit insert, the change stands and its audit row is
+lost — silently, with no retry and no way to detect the gap after the fact. That is
+true even when audit rows share an alias with the audited model; pointing
+`DATABASE_ALIAS` at a separate database only widens the window, since a second
+database can be unreachable while the first one is healthy (see
+`RAISE_ERROR_IF_DB_UNAVAILABLE` and `FALLBACK_TO_DEFAULT` for what happens then).
+Closing this gap needs a durable outbox, which is not implemented.
+
+### When the audit write itself fails
+
+By the time the audit insert runs, the audited change has already committed, so
+raising cannot undo it. All propagation achieves is a traceback at a call site
+whose own work succeeded — and, worse, Django abandons **every later `on_commit`
+callback the application registered**, so a hiccup in the audit database silently
+cancels unrelated work: cache invalidation, outbound mail, webhooks.
+
+`ON_COMMIT_ROBUST` (on by default) therefore logs the failure instead of raising
+it. The log line goes to the `awesome_audit_log.db` logger at `ERROR` with the
+full traceback, names the log table that lost the row, and says the row will not
+be retried. Make sure that logger is not swallowed by your logging config: this
+is the only signal that the audit trail has a hole in it.
+
+It covers every failure, not a chosen subset. Error classes are not portable —
+a missing log table is an `OperationalError` on SQLite and a `ProgrammingError`
+on PostgreSQL and MySQL — so handling some classes and not others would make the
+same bug loud on one backend and quiet on another.
+
+Set `ON_COMMIT_ROBUST = False` to get the previous behaviour, where the exception
+surfaces at whoever exited the `atomic()` block. Note that this is *not* the same
+as fail-closed: it cannot roll the business change back either, it just adds the
+collateral damage. `RAISE_ERROR_IF_DB_UNAVAILABLE` is a different switch, about
+whether an unreachable audit *database* is an error at all, and it is consulted
+before this point.
+
+## Recorded Values
+
+`before`, `after`, and `changes` hold JSON keyed by field `attname` (a `ForeignKey`
+appears as `user_id`, not `user`). Field values are recorded like this:
+
+| Type | Stored as | Example |
+|---|---|---|
+| Aware `DateTimeField` | ISO 8601 converted to UTC, offset kept | `"2026-01-01T09:00:00+00:00"` |
+| Naive `DateTimeField` | ISO 8601, unchanged | `"2026-01-01T12:00:00"` |
+| `DateField` / `TimeField` | ISO 8601 | `"2026-01-01"` / `"12:30:00"` |
+| `DecimalField` | Exact decimal **string** at the field's `decimal_places` | `"1.10"` |
+| `JSONField` | Real JSON, nested structure preserved | `{"a": 1}` |
+| `FileField` / `ImageField` | The stored path; storage is never opened | `"ledger/receipt.pdf"` |
+| `BinaryField` | Base64 ASCII | `"AAH+"` |
+| Anything else | `get_prep_value()`, else `value_to_string()`, else `str()` | |
+| A field that failed to serialize | An explicit marker, never `null` | `"<unserializable: ValueError: …>"` |
+
+Two values that mean the same thing are recorded the same way, so a save that
+changed nothing produces an empty diff: the same instant in a different offset, a
+`JSONField` dict rebuilt in another key order, and `"1.10"`/`1.1`/`Decimal("1.1")`
+on the same `DecimalField` are all *not* changes. Comparison is done on a canonical
+form; what is written to `before`/`after` is the faithful value above.
+
+Decimals are stored as strings rather than JSON numbers because `float(Decimal(...))`
+does not round-trip — `Decimal(stored)` returns exactly what the column holds.
+
+> **Upgrading from ≤ 1.3.0:** decimals used to be stored as floats and datetimes kept
+> whatever offset the in-memory value carried. Rows written by older versions are not
+> rewritten, so a log spanning the upgrade contains both shapes.
 
 ## Bulk Operations
 
@@ -143,10 +274,15 @@ Notes:
   would hit. MySQL has no conflict target and therefore rejects `unique_fields`, so
   `update_conflicts=True` cannot be audited there — the helper raises
   `NotImplementedError` rather than recording an update as a creation.
-- `bulk_create(..., ignore_conflicts=True)` returns objects without primary keys on most
-  backends; those rows can't be audited and are skipped with a warning. If you pass
-  objects that already carry a primary key, rows that were silently skipped because of a
-  conflict are still logged as inserts.
+- When a backend such as MySQL cannot return generated primary keys from a bulk insert,
+  the helper uses supplied primary keys or looks up inserted rows by a populated,
+  unconditional unique key on the business model. If the rows cannot be identified,
+  it rejects the call before inserting. Individual audited saves also support models
+  that have neither of these keys available before insertion.
+- `bulk_create(..., ignore_conflicts=True)` audits only successful inserts. The audited
+  variant inserts one row at a time with savepoints, so it costs more than a regular
+  bulk insert. It skips duplicate-key conflicts and raises other database errors,
+  rolling back the batch. Generated primary keys stay unset on the returned inputs.
 - `QuerySet.delete()` is already covered by Django's delete signals.
 
 Known limitations:

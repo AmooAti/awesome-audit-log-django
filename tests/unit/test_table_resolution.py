@@ -258,11 +258,40 @@ class TestFailedRetry(AuditTableTestCase):
     def test_a_retry_that_still_misses_surfaces_the_backend_error(self):
         # A create that does not make the table reachable from the INSERT -- the
         # wrong-schema case -- must not leak the internal LogTableMissing marker.
+        # Asserted against the write path itself: since P0-05 the *hook* around it
+        # logs rather than raises by default, and that is a separate decision from
+        # what the retry logic does with the error it gets.
+        manager = AuditDatabaseManager()
+        manager._get_connection()
+
+        with patch.object(AuditDatabaseManager, "_create_log_table", autospec=True):
+            with self.assertRaises(OperationalError) as caught:
+                manager._write_rows("widget_log", [_payload("1")])
+
+        self.assertIn("no such table", str(caught.exception))
+
+    @override_settings(AWESOME_AUDIT_LOG={"ON_COMMIT_ROBUST": False})
+    def test_the_backend_error_still_reaches_the_caller_when_robust_is_off(self):
         with patch.object(AuditDatabaseManager, "_create_log_table", autospec=True):
             with self.assertRaises(OperationalError) as caught:
                 AuditDatabaseManager().insert_log_row(Widget, _payload("1"))
 
         self.assertIn("no such table", str(caught.exception))
+
+    def test_by_default_it_is_logged_with_the_table_that_lost_the_row(self):
+        # ON_COMMIT_ROBUST covers every exception class, including this one: the
+        # same defect is an OperationalError on SQLite and a ProgrammingError on
+        # PostgreSQL and MySQL, so swallowing by class would make one bug loud on
+        # some backends and quiet on others. An operator sees ERROR on
+        # ``awesome_audit_log.db`` naming widget_log, with the backend traceback.
+        with patch.object(AuditDatabaseManager, "_create_log_table", autospec=True):
+            with self.assertLogs("awesome_audit_log.db", level="ERROR") as caught:
+                AuditDatabaseManager().insert_log_row(Widget, _payload("1"))
+
+        message = "\n".join(caught.output)
+        self.assertIn("widget_log", message)
+        self.assertIn("no such table", message)
+        self.assertIn("ON_COMMIT_ROBUST", message)
 
     @override_settings(AWESOME_AUDIT_LOG={"RAISE_ERROR_IF_DB_UNAVAILABLE": True})
     def test_an_unreachable_audit_database_still_raises(self):

@@ -2,22 +2,14 @@ import pytest
 from django.db import connections
 from django.test import TransactionTestCase, override_settings
 
-from tests.helpers import fetch_logs_for
+from awesome_audit_log.bulk import audited_bulk_create
+from tests.helpers import fetch_logs_for, require_database
 from tests.config.settings import AWESOME_AUDIT_LOG
-from tests.fixtures.testapp.models import Category, Widget
+from tests.fixtures.testapp.models import Category, UpsertWidget, Widget
+
+require_database("postgres", "postgres_with_different_schema")
 
 
-psycopg_installed = True
-try:
-    import psycopg  # noqa: F401
-except Exception:
-    try:
-        import psycopg2  # noqa: F401
-    except Exception:
-        psycopg_installed = False
-
-
-@pytest.mark.skipif(not psycopg_installed, reason="psycopg/psycopg2 not installed")
 @pytest.mark.django_db(databases=["postgres", "postgres_with_different_schema"])
 @override_settings(
     AWESOME_AUDIT_LOG={**AWESOME_AUDIT_LOG, "DATABASE_ALIAS": "postgres"}
@@ -56,6 +48,21 @@ class TestAuditPostgreSQL(TransactionTestCase):
         self.assertEqual(last["object_pk"], str(w.pk))
         self.assertIn("qty", last["after"])
         self.assertEqual(last["after"]["qty"], 1)
+
+    def test_ignore_conflicts_continues_after_unique_violation(self):
+        widgets = UpsertWidget.objects.using("postgres")
+        widgets.bulk_create([UpsertWidget(code="existing")])
+        inserted = UpsertWidget(code="new")
+        audited_bulk_create(
+            widgets, [UpsertWidget(code="existing"), inserted], ignore_conflicts=True
+        )
+
+        stored = widgets.get(code="new")
+        logs = fetch_logs_for("upsert_widget")
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0]["action"], "insert")
+        self.assertEqual(logs[0]["object_pk"], str(stored.pk))
+        self.assertIsNone(inserted.pk)
 
     def test_update_and_delete_logged(self):
         w = Widget.objects.create(name="B", qty=2)

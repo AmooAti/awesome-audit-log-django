@@ -43,7 +43,10 @@ def insert_audit_log_async(self, model_path: str, payload: dict[str, Any]) -> No
         from awesome_audit_log.db import AuditDatabaseManager
 
         audit_manager = AuditDatabaseManager()
-        audit_manager.insert_log_row(model_class, payload)
+        # robust=False: retrying is better error handling than a log line, and the
+        # audited transaction committed in another process, so there are no
+        # application on_commit() callbacks here for a failure to cancel.
+        audit_manager.insert_log_row(model_class, payload, robust=False)
 
         logger.debug(f"Successfully inserted audit log for {model_path}")
 
@@ -53,18 +56,21 @@ def insert_audit_log_async(self, model_path: str, payload: dict[str, Any]) -> No
         raise self.retry(countdown=60 * (2**self.request.retries), exc=exc)
 
 
-def insert_audit_log_sync(model: models.Model, payload: dict[str, Any]) -> None:
+def insert_audit_log_sync(
+    model: models.Model, payload: dict[str, Any], *, using=None
+) -> None:
     """
     Synchronous audit log insertion (fallback when Celery is not available).
 
     Args:
         model: Django model instance
         payload: Audit log data dictionary
+        using: alias the audited change was written on, not the audit alias
     """
     from awesome_audit_log.db import AuditDatabaseManager
 
     audit_manager = AuditDatabaseManager()
-    audit_manager.insert_log_row(model, payload)
+    audit_manager.insert_log_row(model, payload, using=using)
 
 
 @shared_task(bind=True, max_retries=3)
@@ -78,7 +84,8 @@ def insert_audit_logs_async(
 
         from awesome_audit_log.db import AuditDatabaseManager
 
-        AuditDatabaseManager().insert_log_rows(model_class, payloads)
+        # robust=False for the same reason as insert_audit_log_async().
+        AuditDatabaseManager().insert_log_rows(model_class, payloads, robust=False)
 
         logger.debug(
             f"Successfully inserted {len(payloads)} audit logs for {model_path}"
@@ -89,8 +96,13 @@ def insert_audit_logs_async(
         raise self.retry(countdown=60 * (2**self.request.retries), exc=exc)
 
 
-def insert_audit_logs_sync(model: models.Model, payloads: list[dict[str, Any]]) -> None:
-    """Synchronous batch audit insertion (fallback when Celery is unavailable)."""
+def insert_audit_logs_sync(
+    model: models.Model, payloads: list[dict[str, Any]], *, using=None
+) -> None:
+    """Synchronous batch audit insertion (fallback when Celery is unavailable).
+
+    ``using`` is the alias the audited change was written on, not the audit alias.
+    """
     from awesome_audit_log.db import AuditDatabaseManager
 
-    AuditDatabaseManager().insert_log_rows(model, payloads)
+    AuditDatabaseManager().insert_log_rows(model, payloads, using=using)

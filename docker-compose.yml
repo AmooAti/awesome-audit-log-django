@@ -1,3 +1,5 @@
+# Database engine versions are pinned to match .github/workflows/test.yml
+# when you bump one, bump the other, or local and CI stop testing the same thing.
 services:
   mysql:
     image: mysql:8.0
@@ -5,16 +7,18 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: password
       MYSQL_DATABASE: test_audit_log
-      MYSQL_USER: testuser
-      MYSQL_PASSWORD: testpass
     ports:
       - "3306:3306"
-    volumes:
-      - mysql_data:/var/lib/mysql
-    command: --default-authentication-plugin=mysql_native_password
-  
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: [ "CMD", "mysqladmin", "ping", "-ppassword" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   postgres:
-    image: postgres:latest
+    image: postgres:15
     container_name: audit_log_postgres
     environment:
       POSTGRES_DB: test_audit_log
@@ -22,10 +26,10 @@ services:
       POSTGRES_PASSWORD: password
     ports:
       - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-
-volumes:
-  mysql_data:
-  postgres_data:
-
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD", "pg_isready", "-U", "postgres" ]
+      interval: 10s
+      timeout: 5s
+      retries: 10

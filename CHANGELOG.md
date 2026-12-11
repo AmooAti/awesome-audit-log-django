@@ -7,6 +7,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Releases before 1.3.0 predate this file; see the git history for those.
 
+## Unreleased
+
+### Fixed
+
+- Audited bulk creates on MySQL and other backends without bulk `RETURNING` now use
+  supplied primary keys or recover them through an existing unique key. Batches whose
+  rows cannot be identified are rejected before insertion.
+- Audited `ignore_conflicts=True` records successful inserts only. It uses per-row
+  savepoints, skips duplicate-key conflicts, and raises other database errors.
+- Audit writes follow the transaction on the business database alias. Rolling back
+  the business write also cancels its pending audit write.
+
+### Changed
+
+- Audit snapshots now store decimals as exact strings, aware datetimes in UTC, JSON as
+  structured data, and binary values as base64. Existing audit rows keep their original
+  representation.
+
 ## [1.3.0] - 2026-07-30
 
 ### Added

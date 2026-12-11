@@ -1,9 +1,9 @@
 import uuid
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from django.conf import settings
-from django.db import OperationalError, connection
+from django.db import IntegrityError, OperationalError, connection
 from django.db.models import F
 from django.test import TransactionTestCase, override_settings
 
@@ -14,7 +14,7 @@ from awesome_audit_log.bulk import (
     audited_queryset_update,
 )
 from tests.helpers import fetch_logs_for
-from tests.fixtures.testapp.models import UpsertWidget, Widget
+from tests.fixtures.testapp.models import ScopedWidget, UpsertWidget, Widget
 
 
 class _ReplicaReadRouter:
@@ -88,6 +88,70 @@ class TestExplicitBulkOperationsLogging(TransactionTestCase):
             self.assertIsNone(log["before"])
             self.assertIsNotNone(log["after"])
             self.assertIn("qty", log["after"])
+
+    def test_bulk_create_recovers_generated_keys_by_composite_unique_constraint(self):
+        widgets = [
+            ScopedWidget(scope="second", code="shared"),
+            ScopedWidget(scope="first", code="shared"),
+        ]
+        with (
+            patch.object(
+                type(connection.features),
+                "can_return_rows_from_bulk_insert",
+                new_callable=PropertyMock,
+                return_value=False,
+            ),
+            _audit_settings(BULK_CHUNK_SIZE=2),
+        ):
+            self.assertEqual(
+                audited_bulk_create(ScopedWidget.objects, widgets), widgets
+            )
+
+        stored = dict(ScopedWidget.objects.values_list("scope", "pk"))
+        logs = fetch_logs_for(ScopedWidget._meta.db_table)
+        self.assertEqual(
+            {row["after"]["scope"]: row["object_pk"] for row in logs},
+            {scope: str(pk) for scope, pk in stored.items()},
+        )
+        self.assertEqual(len(logs), 2)
+        self.assertTrue(all(widget.pk is None for widget in widgets))
+
+    def test_ignore_conflicts_logs_only_inserts_across_primary_and_unique_keys(self):
+        UpsertWidget.objects.bulk_create([UpsertWidget(pk=10, code="stored")])
+        attempted = [
+            UpsertWidget(pk=10, code="duplicate-pk"),
+            UpsertWidget(pk=20, code="stored"),
+            UpsertWidget(pk=30, code="explicit"),
+            UpsertWidget(code="generated"),
+            UpsertWidget(code="generated", qty=9),
+        ]
+
+        returned = audited_bulk_create(
+            UpsertWidget.objects, iter(attempted), ignore_conflicts=True
+        )
+
+        self.assertEqual(returned, attempted)
+        self.assertIsNone(attempted[3].pk)
+        self.assertIsNone(attempted[4].pk)
+        generated = UpsertWidget.objects.get(code="generated")
+        self.assertEqual(generated.qty, 0)
+        self.assertEqual(UpsertWidget.objects.count(), 3)
+        self.assertCountEqual(
+            [
+                (row["after"]["code"], row["object_pk"])
+                for row in fetch_logs_for("upsert_widget")
+            ],
+            [("explicit", "30"), ("generated", str(generated.pk))],
+        )
+
+    def test_ignore_conflicts_rolls_back_the_batch_on_other_integrity_errors(self):
+        with self.assertRaises(IntegrityError):
+            Widget.audited_objects.bulk_create(
+                [Widget(name="valid"), Widget(name=None)], ignore_conflicts=True
+            )
+
+        self.assertFalse(Widget.objects.exists())
+        self.assertEqual(fetch_logs_for("widget"), [])
 
     def test_audited_bulk_update_helper_logs_updates(self):
         tag = str(uuid.uuid4())[:8]

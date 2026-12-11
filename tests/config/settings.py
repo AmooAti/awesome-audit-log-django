@@ -65,6 +65,13 @@ DATABASES = {
             "DEPENDENCIES": [],
         },
     },
+    "secondary": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": str(BASE_DIR / "testdb_secondary.sqlite3"),
+        "TEST": {
+            "DEPENDENCIES": [],
+        },
+    },
     "mysql": {
         "ENGINE": "django.db.backends.mysql",
         "NAME": "test_audit_log",
@@ -104,3 +111,45 @@ DATABASES = {
         "OPTIONS": {"options": "-c search_path=public,audit_log"},
     },
 }
+
+# Aliases for the append-only story: the same test database reached through a
+# role that holds far less than the superuser the other aliases connect as.
+#
+# ``TEST: {"MIRROR": ...}`` is what keeps them usable. A mirror is never created
+# or flushed -- Django only points its NAME at the primary's test database -- so
+# nothing here asks a role without CREATEDB to build a test database, and the
+# roles themselves are created at test time by
+# ``tests/integration/test_restricted_privileges.py``, which is also where the
+# grants live.
+RESTRICTED_ROLE_PASSWORD = "restricted"
+
+DATABASES.update(
+    {
+        # INSERT on the log tables, and nothing else: no SELECT, no CREATE.
+        "postgres_append_only": {
+            **DATABASES["postgres"],
+            "USER": "audit_append_only",
+            "PASSWORD": RESTRICTED_ROLE_PASSWORD,
+            "TEST": {"MIRROR": "postgres"},
+        },
+        # The same, plus CREATE on the schema, so create-on-miss can be exercised.
+        "postgres_append_create": {
+            **DATABASES["postgres"],
+            "USER": "audit_append_create",
+            "PASSWORD": RESTRICTED_ROLE_PASSWORD,
+            "TEST": {"MIRROR": "postgres"},
+        },
+        "mysql_append_only": {
+            **DATABASES["mysql"],
+            "USER": "audit_append_only",
+            "PASSWORD": RESTRICTED_ROLE_PASSWORD,
+            "TEST": {"MIRROR": "mysql"},
+        },
+        "mysql_append_create": {
+            **DATABASES["mysql"],
+            "USER": "audit_append_create",
+            "PASSWORD": RESTRICTED_ROLE_PASSWORD,
+            "TEST": {"MIRROR": "mysql"},
+        },
+    }
+)
