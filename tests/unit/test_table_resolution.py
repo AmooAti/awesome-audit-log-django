@@ -157,13 +157,26 @@ class TestPostgresProbe(SimpleTestCase):
 
         self.assertIn("to_regclass", sql)
         self.assertNotIn("information_schema", sql)
-        self.assertEqual(params, ("public.widget_log",))
+        self.assertEqual(params, ('"public"."widget_log"',))
 
     def test_probe_qualifies_the_configured_schema(self):
         with override_settings(AWESOME_AUDIT_LOG={"PG_SCHEMA": "audit_log"}):
             _sql, params = PostgresDatabaseVendor().get_table_exist_query("widget_log")
 
-        self.assertEqual(params, ("audit_log.widget_log",))
+        self.assertEqual(params, ('"audit_log"."widget_log"',))
+
+    @override_settings(AWESOME_AUDIT_LOG={"PG_SCHEMA": '"Audit-Log"'})
+    def test_accepts_a_schema_name_quoted_by_an_older_configuration(self):
+        self.assertEqual(
+            PostgresDatabaseVendor().format_table_name("widget_log"),
+            '"Audit-Log"."widget_log"',
+        )
+
+    def test_keeps_the_existing_postgres_name_for_a_mixed_case_model_table(self):
+        self.assertEqual(
+            PostgresDatabaseVendor().normalize_log_table_name("MixedCase_log"),
+            "mixedcase_log",
+        )
 
 
 class TestUndefinedTableDetection(SimpleTestCase):

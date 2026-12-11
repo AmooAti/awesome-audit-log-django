@@ -1,13 +1,18 @@
 import pytest
+from django.core.management import call_command
 from django.db import connections
 from django.test import TransactionTestCase, override_settings
 
 from awesome_audit_log.bulk import audited_bulk_create
+from awesome_audit_log.db import PostgresDatabaseVendor
 from tests.helpers import fetch_logs_for, require_database
 from tests.config.settings import AWESOME_AUDIT_LOG
 from tests.fixtures.testapp.models import Category, UpsertWidget, Widget
 
 require_database("postgres", "postgres_with_different_schema")
+
+OFF_PATH_SCHEMA = 'Audit-Log "%Ops"'
+OFF_PATH_SCHEMA_SQL = '"Audit-Log ""%Ops"""'
 
 
 @pytest.mark.django_db(databases=["postgres", "postgres_with_different_schema"])
@@ -193,3 +198,78 @@ class TestAuditPostgreSQL(TransactionTestCase):
             widget_logs[0]["after"]["name"], "postgres_with_different_schema_widget"
         )
         self.assertEqual(widget_logs[0]["after"]["qty"], 2)
+
+    def _drop_off_path_schema(self):
+        with connections["postgres"].cursor() as cursor:
+            cursor.execute(f"DROP SCHEMA IF EXISTS {OFF_PATH_SCHEMA_SQL} CASCADE")
+
+    def _create_off_path_schema(self):
+        conn = connections["postgres"]
+        self.addCleanup(self._drop_off_path_schema)
+        with conn.cursor() as cursor:
+            cursor.execute(f"CREATE SCHEMA {OFF_PATH_SCHEMA_SQL}")
+            cursor.execute("SELECT current_schemas(false)")
+            self.assertNotIn(OFF_PATH_SCHEMA, cursor.fetchone()[0])
+        return conn
+
+    def test_off_path_schema_does_not_write_to_a_same_named_table_in_public(self):
+        conn = self._create_off_path_schema()
+        public_widget = Widget.objects.create(name="public")
+
+        with self.settings(
+            AWESOME_AUDIT_LOG={
+                **AWESOME_AUDIT_LOG,
+                "DATABASE_ALIAS": "postgres",
+                "PG_SCHEMA": OFF_PATH_SCHEMA,
+                "ON_COMMIT_ROBUST": False,
+            }
+        ):
+            widget = Widget.objects.create(name="custom schema")
+            widget.name = "updated"
+            widget.save()
+            sql, params = PostgresDatabaseVendor(conn).get_table_exist_query(
+                "widget_log"
+            )
+            with conn.cursor() as cursor:
+                cursor.execute(sql, params)
+                self.assertTrue(cursor.fetchone()[0])
+
+        with conn.cursor() as cursor:
+            cursor.execute(
+                f"SELECT action, object_pk FROM {OFF_PATH_SCHEMA_SQL}.widget_log ORDER BY id"
+            )
+            self.assertEqual(
+                cursor.fetchall(),
+                [("insert", str(widget.pk)), ("update", str(widget.pk))],
+            )
+            cursor.execute("SELECT object_pk FROM public.widget_log")
+            self.assertEqual(cursor.fetchall(), [(str(public_widget.pk),)])
+
+    def test_timestamp_migration_only_alters_the_configured_schema(self):
+        conn = self._create_off_path_schema()
+        with conn.cursor() as cursor:
+            for schema in ("public", OFF_PATH_SCHEMA_SQL):
+                cursor.execute(
+                    f"CREATE TABLE {schema}.widget_log (created_at TIMESTAMPTZ DEFAULT NOW())"
+                )
+
+        with self.settings(
+            AWESOME_AUDIT_LOG={
+                **AWESOME_AUDIT_LOG,
+                "DATABASE_ALIAS": "postgres",
+                "PG_SCHEMA": OFF_PATH_SCHEMA,
+            }
+        ):
+            call_command("migrate_audit_timestamps", force=True, skip_checks=True)
+
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT table_schema, column_default
+                FROM information_schema.columns
+                WHERE table_name = 'widget_log' AND column_name = 'created_at'
+                """
+            )
+            defaults = dict(cursor.fetchall())
+        self.assertIsNone(defaults[OFF_PATH_SCHEMA])
+        self.assertIsNotNone(defaults["public"])

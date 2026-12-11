@@ -81,7 +81,7 @@ class Command(BaseCommand):
 
             migrated_count = 0
             for table in audit_tables:
-                if self._migrate_table(connection, table, dry_run):
+                if self._migrate_table(connection, vendor, table, dry_run):
                     migrated_count += 1
 
             if dry_run:
@@ -145,7 +145,7 @@ class Command(BaseCommand):
 
         return audit_tables
 
-    def _migrate_table(self, connection, table_name, dry_run):
+    def _migrate_table(self, connection, vendor, table_name, dry_run):
         """Migrate a single audit log table."""
         try:
             with connection.cursor() as cursor:
@@ -155,10 +155,11 @@ class Command(BaseCommand):
                         """
                         SELECT column_default 
                         FROM information_schema.columns 
-                        WHERE table_name = %s 
+                        WHERE table_schema = %s
+                        AND table_name = %s
                         AND column_name = 'created_at'
                         """,
-                        [table_name],
+                        [vendor._get_schema(), table_name],
                     )
                     result = cursor.fetchone()
                     if result and result[0]:
@@ -167,9 +168,9 @@ class Command(BaseCommand):
                                 f"  [DRY RUN] Would remove DEFAULT from {table_name}.created_at"
                             )
                         else:
-                            # Remove DEFAULT constraint
                             cursor.execute(
-                                f"ALTER TABLE {table_name} ALTER COLUMN created_at DROP DEFAULT"
+                                f"ALTER TABLE {vendor.format_table_name(table_name)} "
+                                "ALTER COLUMN created_at DROP DEFAULT"
                             )
                             self.stdout.write(
                                 f"  ✓ Removed DEFAULT from {table_name}.created_at"

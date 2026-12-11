@@ -11,6 +11,8 @@ Releases before 1.3.0 predate this file; see the git history for those.
 
 ### Fixed
 
+- PostgreSQL audit writes, table creation, and timestamp migration use the configured
+  schema even when it is outside the connection's `search_path`.
 - Audited bulk creates on MySQL and other backends without bulk `RETURNING` now use
   supplied primary keys or recover them through an existing unique key. Batches whose
   rows cannot be identified are rejected before insertion.

@@ -11,6 +11,9 @@ logger = logging.getLogger(__name__)
 # Vendor codes for "the relation you named does not exist".
 _PG_UNDEFINED_TABLE = "42P01"
 _MYSQL_NO_SUCH_TABLE = 1146
+_PG_IDENTIFIER_FOLD = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
 
 # ``(alias, schema, table)`` triples that are known to exist. Positive entries are
 # kept for the life of the process Entries are dropped when a write proves one wrong,
@@ -177,6 +180,13 @@ class AbstractDatabaseVendor(ABC):
         """Return database specific table/column name."""
         return table_name
 
+    def normalize_log_table_name(self, table_name: str) -> str:
+        return table_name
+
+    def format_table_name(self, table_name: str) -> str:
+        """Return a table reference for SQL statements."""
+        return self.parse_table_strings(table_name)
+
 
 class PostgresDatabaseVendor(AbstractDatabaseVendor):
     def _get_json_type(self) -> str:
@@ -184,17 +194,27 @@ class PostgresDatabaseVendor(AbstractDatabaseVendor):
 
     def _get_schema(self) -> str:
         """Get the schema from settings or default to 'public'."""
-        configured_schema = get_setting("PG_SCHEMA")
-        if configured_schema:
-            return configured_schema
+        schema = get_setting("PG_SCHEMA") or "public"
+        # Accept the quoted spelling used by older configurations.
+        if len(schema) > 1 and schema.startswith('"') and schema.endswith('"'):
+            return schema[1:-1].replace('""', '"')
+        return schema
 
-        return "public"
+    def normalize_log_table_name(self, table_name: str) -> str:
+        # Keep the physical names previously created with unquoted identifiers.
+        return table_name.translate(_PG_IDENTIFIER_FOLD)
+
+    def format_table_name(self, table_name: str) -> str:
+        schema = self._get_schema().replace('"', '""')
+        table = table_name.replace('"', '""')
+        return f'"{schema}"."{table}"'
 
     def get_table_exist_query(self, table_name: str) -> tuple[str, tuple]:
         # to_regclass() reads pg_catalog and returns NULL for a missing relation.
         # information_schema.tables is filtered by privilege.
-        schema = self._get_schema()
-        return "SELECT to_regclass(%s) IS NOT NULL", (f"{schema}.{table_name}",)
+        return "SELECT to_regclass(%s) IS NOT NULL", (
+            self.format_table_name(table_name),
+        )
 
     def is_undefined_table_error(self, exc: BaseException) -> bool:
         return any(
@@ -203,9 +223,7 @@ class PostgresDatabaseVendor(AbstractDatabaseVendor):
 
     def get_create_table_sql(self, table_name: str) -> str:
         json_type = self._get_json_type()
-        schema = self._get_schema()
-        # Include schema in table name if not default
-        full_table_name = f"{schema}.{table_name}" if schema != "public" else table_name
+        full_table_name = self.format_table_name(table_name)
         create_sql = f"""
                    CREATE TABLE IF NOT EXISTS {full_table_name} (
                        id BIGSERIAL PRIMARY KEY,
@@ -449,8 +467,7 @@ class AuditDatabaseManager:
         if not connection:
             return None
 
-        base_table = model._meta.db_table
-        log_table = f"{base_table}_log"
+        log_table = self._vendor.normalize_log_table_name(f"{model._meta.db_table}_log")
         key = self._cache_key(connection, log_table)
         if key in _TABLE_CACHE:
             return log_table
@@ -508,6 +525,7 @@ class AuditDatabaseManager:
         self._insert_rows(self._connection, log_table, payloads)
 
     def _insert_rows(self, connection, log_table: str, payloads: list[dict]):
+        log_table = self._vendor.normalize_log_table_name(log_table)
         statements = self._build_insert_statements(connection, log_table, payloads)
         key = self._cache_key(connection, log_table)
         try:
@@ -543,7 +561,8 @@ class AuditDatabaseManager:
                     raise
 
     def _build_insert_statements(self, connection, log_table: str, payloads: list):
-        table = self._vendor.parse_table_strings(log_table)
+        # The driver parses percent placeholders even inside quoted identifiers.
+        table = self._vendor.format_table_name(log_table).replace("%", "%%")
         cols = self.LOG_COLUMNS
         parsed_cols = ",".join(self._vendor.parse_table_strings(name) for name in cols)
         row_placeholder = "(" + ",".join(["%s"] * len(cols)) + ")"

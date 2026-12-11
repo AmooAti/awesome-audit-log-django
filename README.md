@@ -131,6 +131,10 @@ undefined table (PostgreSQL `42P01`, MySQL `1146`, SQLite `no such table`) does 
 create the table and retry once. The retry runs under a savepoint when the write
 happens inside an open transaction, so a failed attempt never poisons it.
 
+On PostgreSQL, `PG_SCHEMA` names the existing schema where the package creates
+and writes audit tables. It defaults to `public`. Set it to your audit schema if
+an existing installation used `search_path` to route audit writes elsewhere.
+
 Tables proven to exist are remembered per `(database alias, schema, table)` for the
 life of the process. There is no expiry: the entry is dropped only when a write
 shows it to be wrong.
