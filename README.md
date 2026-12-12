@@ -142,11 +142,22 @@ still written even if that leaves the diff empty.
 
 ## Table Resolution
 
-An audit write costs a single `INSERT`. The package does not check whether the
-audit table exists first — it inserts, and only if the backend reports an
-undefined table (PostgreSQL `42P01`, MySQL `1146`, SQLite `no such table`) does it
-create the table and retry once. The retry runs under a savepoint when the write
-happens inside an open transaction, so a failed attempt never poisons it.
+An ordinary audit write to an existing table costs one `INSERT`. If the backend
+reports a missing table (PostgreSQL `42P01`, MySQL `1146`, SQLite `no such table`),
+the package creates it automatically and retries once. PostgreSQL and SQLite
+use savepoints to protect an open Django transaction during the insert attempts.
+
+When several workers need the same new table, PostgreSQL and MySQL coordinate
+creation with a database lock specific to that table. PostgreSQL releases the
+lock at transaction end. MySQL uses the session's `innodb_lock_wait_timeout`
+for the wait and releases the lock after the creation attempt. SQLite uses its
+built-in write locking. Existing tables need no extra lock queries or probes.
+
+**MySQL connection usage.** When the audit connection has autocommit disabled,
+the package opens a temporary connection to the same database for the audit write
+and closes it afterward. This prevents table creation from committing unrelated
+work and keeps a later rollback of that work from discarding a committed event.
+Allow room for this extra connection if your application uses this pattern.
 
 On PostgreSQL, `PG_SCHEMA` names the existing schema where the package creates
 and writes audit tables. It defaults to `public`. Set it to your audit schema if

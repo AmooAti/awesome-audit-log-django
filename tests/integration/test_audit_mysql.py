@@ -82,7 +82,12 @@ class TestAuditMySQL(TransactionTestCase):
                 [Widget(pk=77, name="explicit")]
             )
 
-        self.assertFalse(any("SELECT" in query["sql"] for query in captured))
+        # A first write coordinates table creation, but never refetches widgets.
+        selects = [q["sql"] for q in captured if "SELECT" in q["sql"]]
+        for sql in selects:
+            self.assertTrue(
+                sql.startswith(("SELECT GET_LOCK(", "SELECT RELEASE_LOCK(")), sql
+            )
         self.assertEqual(
             [row["object_pk"] for row in fetch_logs_for("widget", using="mysql")],
             ["77"],

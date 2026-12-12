@@ -16,6 +16,9 @@ Releases before 1.3.0 predate this file; see the git history for those.
 
 ### Fixed
 
+- Automatic table creation on MySQL preserves unrelated open transactions on the
+  audit connection. Concurrent first writes on PostgreSQL and MySQL coordinate
+  creation so workers can record their events without racing to create the table.
 - PostgreSQL audit writes, table creation, and timestamp migration use the configured
   schema even when it is outside the connection's `search_path`.
 - Audited bulk creates on MySQL and other backends without bulk `RETURNING` now use

@@ -1,6 +1,7 @@
 import logging
 import re
 from abc import ABC, abstractmethod
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 
 from django.db import DEFAULT_DB_ALIAS, connections, models, router, transaction
@@ -184,6 +185,9 @@ class AbstractDatabaseVendor(ABC):
         """Return a SQL statement to create a new table."""
         pass
 
+    def creation_cursor(self, connection, table_name: str):
+        return connection.cursor()
+
     def _get_schema(self):
         """Schema the log tables live in, or None for vendors without one."""
         return
@@ -205,6 +209,17 @@ class AbstractDatabaseVendor(ABC):
 
 
 class PostgresDatabaseVendor(AbstractDatabaseVendor):
+    @contextmanager
+    def creation_cursor(self, connection, table_name: str):
+        # IF NOT EXISTS alone can race on the catalog entries for BIGSERIAL.
+        # Coordinate across processes and aliases pointing at the same schema.
+        key = "awesome_audit_log:" + self.format_table_name(table_name)
+        with transaction.atomic(using=connection.alias), connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [key]
+            )
+            yield cursor
+
     def _get_json_type(self) -> str:
         return "JSONB"
 
@@ -263,6 +278,27 @@ class PostgresDatabaseVendor(AbstractDatabaseVendor):
 
 
 class MySQlDatabaseVendor(AbstractDatabaseVendor):
+    @contextmanager
+    def creation_cursor(self, connection, table_name: str):
+        # Named locks are server-wide and limited to 64 characters. Different
+        # Django aliases can share a database, including on case-folding hosts.
+        database = connection.settings_dict["NAME"]
+        key = sha256(
+            f"awesome_audit_log:{database}\0{table_name}".casefold().encode()
+        ).hexdigest()
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT GET_LOCK(%s, @@session.innodb_lock_wait_timeout)", [key]
+            )
+            if cursor.fetchone()[0] != 1:
+                raise OperationalError(
+                    f"Could not acquire creation lock for {table_name}"
+                )
+            try:
+                yield cursor
+            finally:
+                cursor.execute("SELECT RELEASE_LOCK(%s)", [key])
+
     def _get_json_type(self) -> str:
         return "JSON"
 
@@ -374,6 +410,17 @@ def _vendor_for(connection) -> AbstractDatabaseVendor:
     return vendor_class(connection)
 
 
+def _write_connection(connection):
+    # MySQL DDL implicitly commits the session. Isolate the whole write before
+    # the first INSERT so an unrelated rollback cannot discard the audit row
+    # either. A copy uses the same database and credentials but a new session.
+    if connection.features.can_rollback_ddl or connection.get_autocommit():
+        return nullcontext(connection)
+    writer = connection.copy()
+    writer.settings_dict["AUTOCOMMIT"] = True
+    return closing(writer)
+
+
 class AuditDatabaseManager:
     LOG_COLUMNS = [
         "action",
@@ -399,17 +446,17 @@ class AuditDatabaseManager:
     def _cache_key(self, connection, table_name: str) -> tuple:
         return connection.alias, self._vendor._get_schema(), table_name
 
-    def _table_exists(self, table_name: str) -> bool:
+    def _table_exists(self, connection, table_name: str) -> bool:
         query, params = self._vendor.get_table_exist_query(table_name)
 
-        with self._connection.cursor() as cursor:
+        with connection.cursor() as cursor:
             cursor.execute(query, params)
             return cursor.fetchone()[0]
 
-    def _create_log_table(self, log_table: str):
+    def _create_log_table(self, connection, log_table: str):
         create_sql = self._vendor.get_create_table_sql(log_table)
 
-        with self._connection.cursor() as cursor:
+        with self._vendor.creation_cursor(connection, log_table) as cursor:
             cursor.execute(create_sql)
 
     def _get_vendor_for_connection(self):
@@ -493,8 +540,9 @@ class AuditDatabaseManager:
         if key in _TABLE_CACHE:
             return log_table
 
-        if not self._table_exists(log_table):
-            self._create_log_table(log_table)
+        with _write_connection(connection) as writer:
+            if not self._table_exists(writer, log_table):
+                self._create_log_table(writer, log_table)
 
         _TABLE_CACHE.add(key)
         return log_table
@@ -555,15 +603,16 @@ class AuditDatabaseManager:
         log_table = self._vendor.normalize_log_table_name(log_table)
         statements = self._build_insert_statements(connection, log_table, payloads)
         key = self._cache_key(connection, log_table)
-        try:
-            self._attempt_insert(connection, statements)
-        except LogTableMissing as missing:
-            _TABLE_CACHE.discard(key)
-            self._create_log_table(log_table)
+        with _write_connection(connection) as writer:
             try:
-                self._execute(connection, missing.pending)
-            except LogTableMissing as still_missing:
-                raise still_missing.__cause__ or still_missing
+                self._attempt_insert(writer, statements)
+            except LogTableMissing as missing:
+                _TABLE_CACHE.discard(key)
+                self._create_log_table(writer, log_table)
+                try:
+                    self._attempt_insert(writer, missing.pending)
+                except LogTableMissing as still_missing:
+                    raise still_missing.__cause__ or still_missing
         _TABLE_CACHE.add(key)
 
     def _attempt_insert(self, connection, statements):
