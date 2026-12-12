@@ -5,6 +5,7 @@ a plain module. They are not fixtures, so they belong in a plain module.
 """
 
 import json
+import os
 import re
 import socket
 from functools import lru_cache
@@ -64,7 +65,7 @@ def database_unavailable(alias: str) -> str | None:
 
 
 def require_database(*aliases: str) -> None:
-    """Skip the calling module unless every ``alias`` answers.
+    """Require every ``alias`` in CI and skip unavailable databases locally.
 
     Module level on purpose. A skip raised here happens during collection, so
     the tests never enter ``session.items``, and pytest-django never asks
@@ -74,6 +75,11 @@ def require_database(*aliases: str) -> None:
     for alias in aliases:
         reason = database_unavailable(alias)
         if reason:
+            if os.environ.get("CI", "").lower() in {"true", "1"}:
+                pytest.fail(
+                    f"Required integration database is unavailable: {reason}",
+                    pytrace=False,
+                )
             pytest.skip(reason, allow_module_level=True)
 
 

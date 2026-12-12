@@ -22,6 +22,15 @@ from awesome_audit_log.utils import (
 )
 
 
+def _matches_model_label(label: str, model_labels) -> bool:
+    for model_label in model_labels or ():
+        if isinstance(model_label, str):
+            app_label, _, model_name = model_label.partition(".")
+            if f"{app_label}.{model_name.lower()}" == label:
+                return True
+    return False
+
+
 def _should_audit_model(model: models.Model) -> bool:
     if model._meta.app_label == "awesome_audit_log":
         return False
@@ -29,14 +38,11 @@ def _should_audit_model(model: models.Model) -> bool:
         return False
     if audit_is_disabled():
         return False
-    models_opt_out = get_setting("NOT_AUDIT_MODELS")
-    label = f"{model._meta.app_label}.{model._meta.model_name}"
-    if models_opt_out and label in set(models_opt_out or []):
+    label = model._meta.label_lower
+    if _matches_model_label(label, get_setting("NOT_AUDIT_MODELS")):
         return False
     models_opt = get_setting("AUDIT_MODELS")
-    if models_opt == "all":
-        return True
-    return label in set(models_opt or [])
+    return models_opt == "all" or _matches_model_label(label, models_opt)
 
 
 def _is_raw_fixture_load(raw: bool) -> bool:

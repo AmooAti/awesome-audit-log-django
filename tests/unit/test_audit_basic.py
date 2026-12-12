@@ -94,7 +94,7 @@ class TestAuditBasic(TransactionTestCase):
     @override_settings(
         AWESOME_AUDIT_LOG={
             **AWESOME_AUDIT_LOG,
-            "AUDIT_MODELS": ["tests_testapp.category"],
+            "AUDIT_MODELS": ["tests_testapp.Category"],
         }
     )
     def test_only_selected_models_are_logged(self):
@@ -121,7 +121,7 @@ class TestAuditBasic(TransactionTestCase):
     @override_settings(
         AWESOME_AUDIT_LOG={
             **AWESOME_AUDIT_LOG,
-            "NOT_AUDIT_MODELS": ["tests_testapp.widget"],
+            "NOT_AUDIT_MODELS": ["tests_testapp.Widget"],
         }
     )
     def test_opt_out_models_not_logged(self):

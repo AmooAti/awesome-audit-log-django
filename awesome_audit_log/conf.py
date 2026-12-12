@@ -35,5 +35,9 @@ DEFAULTS = {
 }
 
 
+def get_audit_settings():
+    return getattr(settings, "AWESOME_AUDIT_LOG", {})
+
+
 def get_setting(key):
-    return getattr(settings, "AWESOME_AUDIT_LOG", {}).get(key, DEFAULTS[key])
+    return get_audit_settings().get(key, DEFAULTS[key])

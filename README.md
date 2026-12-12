@@ -75,6 +75,23 @@ AWESOME_AUDIT_LOG = {
 }
 ```
 
+### Checking configuration
+
+Run `python manage.py check --tag awesome_audit_log` to validate your settings
+without connecting to the database. Model labels use Django's `app_label.ModelName`
+syntax, with case-insensitive model names.
+
+| Check ID | Level | Trigger |
+| --- | --- | --- |
+| `awesome_audit_log.E001` | Error | Unknown setting name |
+| `awesome_audit_log.E002` | Error | Audit database alias is absent and there is no configured fallback |
+| `awesome_audit_log.E003` | Error | Invalid setting value or type, including a nonpositive chunk size |
+| `awesome_audit_log.E004` | Error | An audit model label cannot be resolved |
+| `awesome_audit_log.W001` | Warning | The database error policy overrides the configured fallback |
+| `awesome_audit_log.W002` | Warning | Async mode falls back to synchronous writes because Celery is unavailable |
+| `awesome_audit_log.W003` | Warning | The selected audit database does not use `PG_SCHEMA` |
+| `awesome_audit_log.W004` | Warning | An absent audit database alias falls back to `default` |
+
 ## What Gets Logged
 
 A row is written for every create and every delete, and for an update **only when
@@ -347,3 +364,7 @@ poetry run pytest
 poetry run ruff check awesome_audit_log tests
 poetry run ruff format --check awesome_audit_log tests
 ```
+
+Start PostgreSQL and MySQL with `docker compose up -d --wait` to run the full suite.
+The integration suites skip unavailable database services locally. CI treats an
+unavailable database as a test failure.

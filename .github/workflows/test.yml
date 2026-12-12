@@ -88,6 +88,7 @@ jobs:
         poetry run pip install --upgrade "Django==${{ matrix.django-version }}.*"
 
     - name: Run tests
+      # GitHub Actions sets CI=true, which makes unavailable databases fatal.
       run: |
         poetry run pytest --cov=awesome_audit_log --cov-report=xml
 

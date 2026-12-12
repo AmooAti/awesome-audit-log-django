@@ -9,6 +9,11 @@ Releases before 1.3.0 predate this file; see the git history for those.
 
 ## Unreleased
 
+### Added
+
+- Django system checks validate audit settings, database aliases, and model labels
+  without opening database connections.
+
 ### Fixed
 
 - PostgreSQL audit writes, table creation, and timestamp migration use the configured

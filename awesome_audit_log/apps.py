@@ -1,6 +1,9 @@
-from django.apps import AppConfig
+from collections.abc import Mapping
 
-from awesome_audit_log.conf import get_setting
+from django.apps import AppConfig
+from django.core.checks import register
+
+from awesome_audit_log.conf import get_audit_settings, get_setting
 
 
 class AwesomeAuditLogConfig(AppConfig):
@@ -9,7 +12,10 @@ class AwesomeAuditLogConfig(AppConfig):
     verbose_name = "Awesome Audit Log"
 
     def ready(self):
-        if get_setting("ENABLED"):
+        from .checks import check_audit_settings
+
+        register(check_audit_settings, "awesome_audit_log")
+        if isinstance(get_audit_settings(), Mapping) and get_setting("ENABLED"):
             from . import signals  # noqa: F401
 
             if get_setting("CAPTURE_COMMANDS"):
