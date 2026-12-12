@@ -6,6 +6,7 @@ from django.test.utils import CaptureQueriesContext
 
 from awesome_audit_log import bulk
 from awesome_audit_log.bulk import audited_bulk_create
+from awesome_audit_log.db import log_table_name
 from tests.helpers import fetch_logs_for, require_database
 from tests.fixtures.testapp.models import Category, UpsertWidget, Widget
 from tests.config.settings import AWESOME_AUDIT_LOG
@@ -67,7 +68,7 @@ class TestAuditMySQL(TransactionTestCase):
         audited_bulk_create(UpsertWidget.objects.using("mysql"), widgets)
 
         stored = dict(UpsertWidget.objects.using("mysql").values_list("code", "pk"))
-        logs = fetch_logs_for("upsert_widget")
+        logs = fetch_logs_for("upsert_widget", using="mysql")
         self.assertEqual(len(logs), 2)
         self.assertEqual(
             {row["after"]["code"]: row["object_pk"] for row in logs},
@@ -82,7 +83,10 @@ class TestAuditMySQL(TransactionTestCase):
             )
 
         self.assertFalse(any("SELECT" in query["sql"] for query in captured))
-        self.assertEqual([row["object_pk"] for row in fetch_logs_for("widget")], ["77"])
+        self.assertEqual(
+            [row["object_pk"] for row in fetch_logs_for("widget", using="mysql")],
+            ["77"],
+        )
 
     def test_bulk_create_refuses_unidentifiable_batch_before_writing(self):
         with self.assertRaisesRegex(
@@ -93,7 +97,7 @@ class TestAuditMySQL(TransactionTestCase):
             )
 
         self.assertFalse(Widget.objects.using("mysql").exists())
-        self.assertEqual(fetch_logs_for("widget"), [])
+        self.assertEqual(fetch_logs_for("widget", using="mysql"), [])
 
     def test_bulk_create_rolls_back_when_recovery_cannot_identify_the_insert(self):
         widgets = UpsertWidget.objects.using("mysql")
@@ -104,7 +108,7 @@ class TestAuditMySQL(TransactionTestCase):
             audited_bulk_create(widgets, [UpsertWidget(code="missing from refetch")])
 
         self.assertFalse(widgets.exists())
-        self.assertEqual(fetch_logs_for("upsert_widget"), [])
+        self.assertEqual(fetch_logs_for("upsert_widget", using="mysql"), [])
 
     def test_ignore_conflicts_audits_the_actual_insert_on_commit(self):
         widgets = UpsertWidget.objects.using("mysql")
@@ -117,10 +121,10 @@ class TestAuditMySQL(TransactionTestCase):
         ]
         with transaction.atomic(using="mysql"):
             audited_bulk_create(widgets, attempts, ignore_conflicts=True)
-            self.assertEqual(fetch_logs_for("upsert_widget"), [])
+            self.assertEqual(fetch_logs_for("upsert_widget", using="mysql"), [])
 
         stored = widgets.get(code="new")
-        logs = fetch_logs_for("upsert_widget")
+        logs = fetch_logs_for("upsert_widget", using="mysql")
         self.assertEqual(widgets.count(), 2)
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0]["object_pk"], str(stored.pk))
@@ -135,7 +139,8 @@ class TestAuditMySQL(TransactionTestCase):
 
         self.assertFalse(widgets.exists())
         self.assertNotIn(
-            "upsert_widget_log", connections["mysql"].introspection.table_names()
+            log_table_name("upsert_widget", "mysql"),
+            connections["mysql"].introspection.table_names(),
         )
 
     def test_update_and_delete_logged(self):

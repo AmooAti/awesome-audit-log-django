@@ -1,7 +1,9 @@
 import logging
+import re
 from abc import ABC, abstractmethod
+from hashlib import sha256
 
-from django.db import connections, models, router, transaction
+from django.db import DEFAULT_DB_ALIAS, connections, models, router, transaction
 from django.db.utils import ConnectionDoesNotExist, OperationalError
 
 from awesome_audit_log.conf import get_setting
@@ -35,15 +37,31 @@ def reset_table_cache() -> None:
 def resolve_business_alias(model: models.Model, instance=None, using=None) -> str:
     """Alias the audited change itself was written on.
 
-    Deliberately not the audit alias: the only question a deferral has to answer is
-    "did the change I am about to log actually commit?".
-    Only the connection that carried the change knows.
+    This determines both the history table and the commit callback. The audit
+    alias independently determines where the table lives.
     """
     if using:
         return using
     if instance is not None and instance._state.db:
         return instance._state.db
     return router.db_for_write(model)
+
+
+def log_table_name(db_table: str, using: str) -> str:
+    """Name a history by its source, independently of the audit destination."""
+    if using == DEFAULT_DB_ALIAS:
+        return f"{db_table}_log"
+
+    # Keep the digest even for short names. Case folding, punctuation replacement
+    # and truncation can all make distinct source names look identical.
+    digest = sha256(f"{using}\0{db_table}".encode()).hexdigest()[:16]
+    alias = re.sub("[^a-z0-9_]", "_", using.lower())[:16]
+    suffix = f"__{alias}_{digest}_log"
+    # ASCII keeps the entire identifier within PostgreSQL's 63-byte limit.
+    base = re.sub("[^a-zA-Z0-9_]", "_", db_table)
+    if base[:1].isdigit():
+        base = "_" + base
+    return base[: 63 - len(suffix)] + suffix
 
 
 def run_after_commit(fn, using: str, *, target: str = "audit log", robust=None) -> None:
@@ -57,10 +75,8 @@ def run_after_commit(fn, using: str, *, target: str = "audit log", robust=None) 
     ``target`` only names the audit stream in the log line an ON_COMMIT_ROBUST
     failure produces; it never affects where anything is written.
 
-    ``robust`` defaults to the ON_COMMIT_ROBUST setting. A caller passes False
-    only when it has better error handling of its own than a log line -- the
-    Celery tasks retry, and there are no application on_commit() callbacks to
-    protect inside a worker.
+    ``robust`` defaults to ON_COMMIT_ROBUST. Pass False to propagate errors
+    to a caller with its own error handling.
     """
     if get_setting("ON_COMMIT_ROBUST") if robust is None else robust:
         fn = _log_instead_of_raising(fn, target)
@@ -462,12 +478,17 @@ class AuditDatabaseManager:
         logger.warning("Audit db is not available", exc_info=True)
         return None
 
-    def ensure_log_table_for_model_exist(self, model: models.Model) -> str | None:
+    def ensure_log_table_for_model_exist(
+        self, model: models.Model, *, using=None
+    ) -> str | None:
         connection = self._get_connection()
         if not connection:
             return None
 
-        log_table = self._vendor.normalize_log_table_name(f"{model._meta.db_table}_log")
+        alias = resolve_business_alias(model, using=using)
+        log_table = self._vendor.normalize_log_table_name(
+            log_table_name(model._meta.db_table, alias)
+        )
         key = self._cache_key(connection, log_table)
         if key in _TABLE_CACHE:
             return log_table
@@ -496,17 +517,23 @@ class AuditDatabaseManager:
         if not connection:
             return
 
-        log_table = f"{model._meta.db_table}_log"
+        alias = resolve_business_alias(model, using=using)
+        log_table = log_table_name(model._meta.db_table, alias)
 
         def _do_insert():
             self._write_rows(log_table, payloads)
 
         run_after_commit(
             _do_insert,
-            using=resolve_business_alias(model, using=using),
+            using=alias,
             target=log_table,
             robust=robust,
         )
+
+    def insert_committed_log_rows(self, model, payloads: list[dict], *, using: str):
+        """Celery runs after commit. The worker only needs the audit connection."""
+        if payloads and self._get_connection():
+            self._write_rows(log_table_name(model._meta.db_table, using), payloads)
 
     def _write_rows(self, log_table: str, payloads: list[dict]):
         connection = self._connection

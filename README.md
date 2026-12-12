@@ -5,7 +5,7 @@
 ![Python versions](https://img.shields.io/pypi/pyversions/awesome-audit-log-django)
 ![License](https://img.shields.io/pypi/l/awesome-audit-log-django)
 
-Django audit logging that writes each model's history to its own `<table>_log` table, with optional async logging via Celery.
+Django audit logging with separate history tables for each model and source database alias, with optional async logging via Celery.
 
 A per-model log table (instead of one shared audit table) keeps writes cheap, makes per-model queries fast, and lets you truncate or archive a single model's history in isolation. Logs can live in your default database or a dedicated one.
 
@@ -143,7 +143,7 @@ still written even if that leaves the diff empty.
 ## Table Resolution
 
 An audit write costs a single `INSERT`. The package does not check whether the
-`<table>_log` table exists first — it inserts, and only if the backend reports an
+audit table exists first — it inserts, and only if the backend reports an
 undefined table (PostgreSQL `42P01`, MySQL `1146`, SQLite `no such table`) does it
 create the table and retry once. The retry runs under a savepoint when the write
 happens inside an open transaction, so a failed attempt never poisons it.
@@ -169,6 +169,34 @@ Recovery is automatic even if you forget (the next write recreates the table), b
 clearing keeps the behaviour explicit.
 
 ## Transactions and Multiple Databases
+
+The source alias selects the history table. `DATABASE_ALIAS` selects the database
+that stores it. For example, order 42 on `default` and order 42 on `warehouse`
+have separate histories even when both write to the same audit database.
+
+- Writes on `default` keep the original `<table>_log` name.
+- Other aliases use `<table>__<alias>_<digest>_log`. The package shortens and
+  sanitizes names, then includes a digest of the full source alias and table
+  name so similar names stay distinct. Renaming an alias starts a new history.
+
+To look up the name without querying the database, use the same helper as the writer.
+PostgreSQL additionally folds ASCII capitals to lowercase.
+
+```python
+from awesome_audit_log.db import log_table_name
+
+log_table_name("orders", "default")    # orders_log
+log_table_name("orders", "warehouse")  # orders__warehouse_5edf38ba45f8b990_log
+```
+
+**Upgrading a multi-database installation.** Keep the old `<table>_log` for
+historical queries. Older rows have no source alias, so the package leaves them
+in place. Update reports for non-default sources to read the new tables from
+the first write after upgrade. The package creates them automatically, so the
+audit role needs permission to create them. No manual models or tables are required.
+
+If using Celery, upgrade all workers before producers. New jobs carry the source
+alias. Already queued jobs without it still write to the original table.
 
 An audit row is written only after the transaction that carried the change commits.
 The deferral follows the connection the audited model was actually written on — the

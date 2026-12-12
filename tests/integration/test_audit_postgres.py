@@ -63,7 +63,7 @@ class TestAuditPostgreSQL(TransactionTestCase):
         )
 
         stored = widgets.get(code="new")
-        logs = fetch_logs_for("upsert_widget")
+        logs = fetch_logs_for("upsert_widget", using="postgres")
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0]["action"], "insert")
         self.assertEqual(logs[0]["object_pk"], str(stored.pk))

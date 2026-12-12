@@ -28,6 +28,10 @@ Releases before 1.3.0 predate this file; see the git history for those.
 
 ### Changed
 
+- Audit writes from non-default source databases now use separate, automatically
+  created tables. The default source keeps `<table>_log`. Existing rows stay in
+  place. Upgrade Celery workers before producers and update multi-database reports
+  as described in the [upgrade notes](README.md#transactions-and-multiple-databases).
 - Added Python 3.15 and Django 6.1 support. Python 3.15 requires Django 6.1.3 or newer.
 - Audit snapshots now store decimals as exact strings, aware datetimes in UTC, JSON as
   structured data, and binary values as base64. Existing audit rows keep their original

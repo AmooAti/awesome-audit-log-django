@@ -47,7 +47,7 @@ class TestNonDefaultAliasDeferral(TransactionTestCase):
                 raise _Rollback
 
         self.assertEqual(Widget.objects.using(BUSINESS_ALIAS).count(), 0)
-        self.assertEqual(fetch_logs_for("widget"), [])
+        self.assertEqual(fetch_logs_for("widget", using=BUSINESS_ALIAS), [])
 
     def test_committed_change_is_logged_exactly_once(self):
         with transaction.atomic(using=BUSINESS_ALIAS):
@@ -55,7 +55,7 @@ class TestNonDefaultAliasDeferral(TransactionTestCase):
                 name="committed", qty=1
             )
 
-        logs = fetch_logs_for("widget")
+        logs = fetch_logs_for("widget", using=BUSINESS_ALIAS)
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0]["action"], "insert")
         self.assertEqual(logs[0]["object_pk"], str(widget.pk))
@@ -67,7 +67,7 @@ class TestNonDefaultAliasDeferral(TransactionTestCase):
                     Widget.objects.create(name="routed", qty=1)
                     raise _Rollback
 
-        self.assertEqual(fetch_logs_for("widget"), [])
+        self.assertEqual(fetch_logs_for("widget", using=BUSINESS_ALIAS), [])
 
     def test_deferral_does_not_ride_on_an_unrelated_default_transaction(self):
         # The inverse failure: a bare on_commit() registers against ``default``, so an
@@ -78,11 +78,11 @@ class TestNonDefaultAliasDeferral(TransactionTestCase):
                     Widget.objects.using(BUSINESS_ALIAS).create(name="crossed", qty=1)
                     raise _Rollback
 
-        self.assertEqual(fetch_logs_for("widget"), [])
+        self.assertEqual(fetch_logs_for("widget", using=BUSINESS_ALIAS), [])
 
     def test_rolled_back_update_and_delete_are_not_logged(self):
         widget = Widget.objects.using(BUSINESS_ALIAS).create(name="kept", qty=1)
-        self.assertEqual(len(fetch_logs_for("widget")), 1)
+        self.assertEqual(len(fetch_logs_for("widget", using=BUSINESS_ALIAS)), 1)
 
         with self.assertRaises(_Rollback):
             with transaction.atomic(using=BUSINESS_ALIAS):
@@ -91,14 +91,21 @@ class TestNonDefaultAliasDeferral(TransactionTestCase):
                 widget.delete(using=BUSINESS_ALIAS)
                 raise _Rollback
 
-        self.assertEqual([r["action"] for r in fetch_logs_for("widget")], ["insert"])
+        self.assertEqual(
+            [r["action"] for r in fetch_logs_for("widget", using=BUSINESS_ALIAS)],
+            ["insert"],
+        )
 
     def test_before_image_is_read_from_the_business_alias(self):
         widget = Widget.objects.using(BUSINESS_ALIAS).create(name="before-image", qty=1)
         widget.qty = 2
         widget.save(using=BUSINESS_ALIAS)
 
-        updates = [r for r in fetch_logs_for("widget") if r["action"] == "update"]
+        updates = [
+            r
+            for r in fetch_logs_for("widget", using=BUSINESS_ALIAS)
+            if r["action"] == "update"
+        ]
         self.assertEqual(len(updates), 1)
         self.assertIsNotNone(updates[0]["before"])
         self.assertEqual(updates[0]["before"]["qty"], 1)
@@ -116,7 +123,7 @@ class TestNonDefaultAliasBulkDeferral(TransactionTestCase):
                 )
                 raise _Rollback
 
-        self.assertEqual(fetch_logs_for("widget"), [])
+        self.assertEqual(fetch_logs_for("widget", using=BUSINESS_ALIAS), [])
 
     def test_committed_bulk_create_is_logged(self):
         with transaction.atomic(using=BUSINESS_ALIAS):
@@ -124,7 +131,7 @@ class TestNonDefaultAliasBulkDeferral(TransactionTestCase):
                 [Widget(name=f"bulk-{i}", qty=i) for i in range(3)]
             )
 
-        logs = fetch_logs_for("widget")
+        logs = fetch_logs_for("widget", using=BUSINESS_ALIAS)
         self.assertEqual(len(logs), 3)
         self.assertEqual({r["action"] for r in logs}, {"insert"})
 
@@ -136,7 +143,10 @@ class TestNonDefaultAliasBulkDeferral(TransactionTestCase):
                 Widget.audited_objects.using(BUSINESS_ALIAS).update(qty=9)
                 raise _Rollback
 
-        self.assertEqual([r["action"] for r in fetch_logs_for("widget")], ["insert"])
+        self.assertEqual(
+            [r["action"] for r in fetch_logs_for("widget", using=BUSINESS_ALIAS)],
+            ["insert"],
+        )
 
 
 class TestNonDefaultAliasAsyncDispatch(TransactionTestCase):

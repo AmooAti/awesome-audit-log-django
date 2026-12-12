@@ -6,7 +6,11 @@ from django.dispatch import receiver
 
 from awesome_audit_log.conf import get_setting
 from awesome_audit_log.context import audit_is_disabled, get_request_ctx
-from awesome_audit_log.db import resolve_business_alias, run_after_commit
+from awesome_audit_log.db import (
+    log_table_name,
+    resolve_business_alias,
+    run_after_commit,
+)
 from awesome_audit_log.tasks import (
     CELERY_AVAILABLE,
     insert_audit_log_async,
@@ -163,9 +167,9 @@ def _insert_audit_log(
     if get_setting("ASYNC") and CELERY_AVAILABLE:
         # Deferred so a rolled-back change is never queued for logging.
         run_after_commit(
-            lambda: insert_audit_log_async.delay(model_path, payload),
+            lambda: insert_audit_log_async.delay(model_path, payload, using=alias),
             using=alias,
-            target=f"{sender._meta.db_table}_log (enqueue)",
+            target=f"{log_table_name(sender._meta.db_table, alias)} (enqueue)",
         )
     else:
         insert_audit_log_sync(sender, payload, using=alias)
@@ -183,9 +187,9 @@ def _insert_audit_logs(
 
     if get_setting("ASYNC") and CELERY_AVAILABLE:
         run_after_commit(
-            lambda: insert_audit_logs_async.delay(model_path, payloads),
+            lambda: insert_audit_logs_async.delay(model_path, payloads, using=alias),
             using=alias,
-            target=f"{sender._meta.db_table}_log (enqueue)",
+            target=f"{log_table_name(sender._meta.db_table, alias)} (enqueue)",
         )
     else:
         insert_audit_logs_sync(sender, payloads, using=alias)

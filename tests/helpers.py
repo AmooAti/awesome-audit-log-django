@@ -14,6 +14,7 @@ import pytest
 from django.db import connection, connections
 
 from awesome_audit_log.conf import get_setting
+from awesome_audit_log.db import log_table_name
 
 LOG_TABLE_REGEX = re.compile(r".*_log$")
 
@@ -83,8 +84,8 @@ def require_database(*aliases: str) -> None:
             pytest.skip(reason, allow_module_level=True)
 
 
-def fetch_logs_for(base_table: str) -> list[dict]:
-    table = f"{base_table}_log"
+def fetch_logs_for(base_table: str, *, using="default") -> list[dict]:
+    table = log_table_name(base_table, using)
 
     # Choose the audit connection based on settings, fall back to default
     alias = get_setting("DATABASE_ALIAS")

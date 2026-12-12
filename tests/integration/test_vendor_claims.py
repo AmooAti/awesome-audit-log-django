@@ -188,7 +188,9 @@ class TestPostgresBinaryColumns(TransactionTestCase):
         record.save(using="postgres")
 
         updates = [
-            row for row in fetch_logs_for("blob_record") if row["action"] == "update"
+            row
+            for row in fetch_logs_for("blob_record", using="postgres")
+            if row["action"] == "update"
         ]
         self.assertEqual(len(updates), 1)
         self.assertIn("label", updates[0]["changes"])
@@ -242,7 +244,9 @@ class TestMySQLBinaryColumns(TransactionTestCase):
         record.save(using="mysql")
 
         updates = [
-            row for row in fetch_logs_for("blob_record") if row["action"] == "update"
+            row
+            for row in fetch_logs_for("blob_record", using="mysql")
+            if row["action"] == "update"
         ]
         self.assertEqual(len(updates), 1)
         self.assertIn("label", updates[0]["changes"])
@@ -250,3 +254,29 @@ class TestMySQLBinaryColumns(TransactionTestCase):
         expected = base64.b64encode(b"\x00\x01\xfe").decode("ascii")
         self.assertEqual(updates[0]["before"]["data"], expected)
         self.assertEqual(updates[0]["after"]["data"], expected)
+
+
+class TestSharedAuditDestination(TransactionTestCase):
+    databases = ["default", "postgres", "mysql"]
+
+    def test_same_primary_key_on_three_sources_stays_separate(self):
+        for destination in ("postgres", "mysql"):
+            with (
+                self.subTest(destination=destination),
+                override_settings(
+                    AWESOME_AUDIT_LOG={
+                        **AWESOME_AUDIT_LOG,
+                        "DATABASE_ALIAS": destination,
+                    }
+                ),
+            ):
+                pk = 42 if destination == "postgres" else 43
+                for source in ("default", "postgres", "mysql"):
+                    Widget.objects.using(source).create(pk=pk, name=source)
+
+                for source in ("default", "postgres", "mysql"):
+                    logs = fetch_logs_for("widget", using=source)
+                    self.assertEqual(
+                        [(row["object_pk"], row["after"]["name"]) for row in logs],
+                        [(str(pk), source)],
+                    )

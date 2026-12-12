@@ -47,7 +47,7 @@ class CeleryIntegrationTestCase(TestCase):
                 _insert_audit_log(self.model, self.payload)
             # Check that async was called (on commit) and sync was not
             mock_async.delay.assert_called_once_with(
-                "tests_testapp.widget", self.payload
+                "tests_testapp.widget", self.payload, using="default"
             )
             mock_sync.assert_not_called()
 
@@ -94,13 +94,11 @@ class CeleryIntegrationTestCase(TestCase):
 
         insert_audit_log_async("tests_testapp.widget", self.payload)
 
-        mock_get_model.assert_called_once_with("tests_testapp", "widget")
+        mock_get_model.assert_called_once_with("tests_testapp.widget")
         mock_audit_manager.assert_called_once()
-        # The worker runs after the business commit, so it has no alias to defer on.
-        # robust=False so a failed insert reaches the task and its retry fires,
-        # rather than being logged and reported as a success.
-        mock_instance.insert_log_row.assert_called_once_with(
-            mock_model, self.payload, robust=False
+        # Older queued messages have no source alias and retain the legacy name.
+        mock_instance.insert_committed_log_rows.assert_called_once_with(
+            mock_model, [self.payload], using="default"
         )
 
     @patch("awesome_audit_log.tasks.insert_audit_log_async.retry")
@@ -115,7 +113,9 @@ class CeleryIntegrationTestCase(TestCase):
         mock_instance = MagicMock()
         mock_audit_manager.return_value = mock_instance
 
-        mock_instance.insert_log_row.side_effect = Exception("Database error")
+        mock_instance.insert_committed_log_rows.side_effect = Exception(
+            "Database error"
+        )
         mock_retry.side_effect = Exception("Retry exception")
 
         with pytest.raises(Exception):

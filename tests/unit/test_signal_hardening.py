@@ -386,14 +386,8 @@ class TestOnCommitRobust(TransactionTestCase):
         )
 
     def test_an_explicit_robust_false_propagates_whatever_the_setting_says(self):
-        # Inside a Celery worker there is no open transaction, so the inline branch
-        # runs. Swallowing there would leave the task reporting success and
-        # silently disable its retries, losing the row with no second attempt.
         with self._failing_write():
             with self.assertRaises(ProgrammingError):
                 AuditDatabaseManager().insert_log_row(
                     Widget, _widget_payload(), robust=False
                 )
-
-    # That the Celery tasks actually pass robust=False is asserted in
-    # tests/unit/test_celery_integration.py, against the call they make.
