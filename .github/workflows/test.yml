@@ -7,32 +7,13 @@ on:
     branches: [ main ]
 
 jobs:
-  test:
+  fast:
+    name: SQLite / Python ${{ matrix.python-version }} / Django ${{ matrix.django-version }}
     runs-on: ubuntu-latest
-    needs: [ lint ]
-
-    services:
-      mysql:
-        image: ${{ matrix.django-version == '6.1' && 'mysql:8.4' || 'mysql:8.0' }}
-        env:
-          MYSQL_ROOT_PASSWORD: password
-          MYSQL_DATABASE: test_audit_log
-        ports: [ "3306:3306" ]
-        options: >-
-          --health-cmd="mysqladmin ping -ppassword"
-          --health-interval=10s --health-timeout=5s --health-retries=5
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: test_audit_log
-        ports: [ "5432:5432" ]
-        options: >-
-          --health-cmd="pg_isready -U postgres"
-          --health-interval=10s --health-timeout=5s --health-retries=5
-
+    env:
+      TEST_SUITE: tests/unit
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
         django-version: ["5.0", "5.1", "5.2", "6.0", "6.1"]
@@ -60,7 +41,7 @@ jobs:
           - python-version: "3.15"
             django-version: "6.0"
 
-    steps:
+    steps: &test-steps
     - uses: actions/checkout@v6
 
     - name: Set up Python ${{ matrix.python-version }}
@@ -69,7 +50,8 @@ jobs:
       with:
         python-version: ${{ matrix.python-version }}
 
-    - name: Install Poetry
+    - &install-poetry
+      name: Install Poetry
       uses: snok/install-poetry@v1
       with:
         version: latest
@@ -88,9 +70,8 @@ jobs:
         poetry run pip install --upgrade "Django==${{ matrix.django-version }}.*"
 
     - name: Run tests
-      # GitHub Actions sets CI=true, which makes unavailable databases fatal.
       run: |
-        poetry run pytest --cov=awesome_audit_log --cov-report=xml
+        poetry run pytest "$TEST_SUITE" --cov=awesome_audit_log --cov-report=xml
 
     - name: Upload coverage to Codecov
       uses: codecov/codecov-action@v5
@@ -98,6 +79,44 @@ jobs:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: ./coverage.xml
         fail_ci_if_error: false
+
+  databases:
+    name: PostgreSQL ${{ matrix.postgres }} / ${{ matrix.mysql }} / Django ${{ matrix.django-version }}
+    runs-on: ubuntu-latest
+    env:
+      # Includes the restricted-role and concurrent table creation tests.
+      TEST_SUITE: tests/integration
+    strategy:
+      fail-fast: false
+      matrix:
+        # Exercise each Django series without multiplying the SQLite matrix.
+        include:
+          - { python-version: "3.10", django-version: "5.0", postgres: "14", mysql: "mysql:8.0" }
+          - { python-version: "3.12", django-version: "5.1", postgres: "16", mysql: "mysql:8.0" }
+          - { python-version: "3.13", django-version: "5.2", postgres: "18", mysql: "mysql:8.4" }
+          - { python-version: "3.14", django-version: "6.0", postgres: "17", mysql: "mysql:8.4" }
+          - { python-version: "3.15", django-version: "6.1", postgres: "15", mysql: "mysql:8.4" }
+    services:
+      mysql:
+        image: ${{ matrix.mysql }}
+        env:
+          MYSQL_ROOT_PASSWORD: password
+          MYSQL_DATABASE: test_audit_log
+          MYSQL_ROOT_HOST: "%"
+        ports: [ "3306:3306" ]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ppassword"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: test_audit_log
+        ports: [ "5432:5432" ]
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d test_audit_log"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    steps: *test-steps
 
   lint:
     runs-on: ubuntu-latest
@@ -109,12 +128,7 @@ jobs:
       with:
         python-version: "3.12"
 
-    - name: Install Poetry
-      uses: snok/install-poetry@v1
-      with:
-        version: latest
-        virtualenvs-create: true
-        virtualenvs-in-project: true
+    - *install-poetry
 
     - name: Install dependencies
       run: poetry install --no-interaction --no-root
@@ -122,3 +136,4 @@ jobs:
     - name: Run linting
       run: |
         poetry run ruff check awesome_audit_log tests
+        poetry run ruff format --check awesome_audit_log tests

@@ -112,7 +112,13 @@ class TestConcurrentCreation(TransactionTestCase):
             try:
                 insert(index)
             finally:
-                connections[alias].close()
+                worker = connections[alias]
+                worker.close()
+                # Django keeps in-memory SQLite connections open. Only the
+                # main thread needs to keep this database alive after the test.
+                if worker.vendor == "sqlite" and worker.connection is not None:
+                    worker.connection.close()
+                    del connections[alias]
 
         with (
             override_settings(

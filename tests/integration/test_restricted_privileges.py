@@ -11,9 +11,11 @@ time.
 """
 
 import MySQLdb
+from django.core.management import call_command
 from django.db import connections
 from django.db.utils import OperationalError, ProgrammingError
 from django.test import TransactionTestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 
 from awesome_audit_log.db import (
     MySQlDatabaseVendor,
@@ -54,6 +56,43 @@ def _create_log_table_as_admin(alias: str) -> None:
     )
     with connections[alias].cursor() as cursor:
         cursor.execute(vendor.get_create_table_sql(LOG_TABLE))
+
+
+def _migrate_as_admin(alias):
+    with override_settings(
+        AWESOME_AUDIT_LOG={
+            **AWESOME_AUDIT_LOG,
+            "DATABASE_ALIAS": alias,
+            "AUTO_CREATE_TABLES": False,
+            "AUDIT_MODELS": [Widget._meta.label],
+        }
+    ):
+        call_command(
+            "migrate",
+            "awesome_audit_log",
+            database=alias,
+            interactive=False,
+            verbosity=0,
+            skip_checks=True,
+        )
+
+
+def _write_as_restricted_user(test, alias):
+    with (
+        override_settings(
+            AWESOME_AUDIT_LOG={
+                **AWESOME_AUDIT_LOG,
+                "DATABASE_ALIAS": alias,
+                "AUTO_CREATE_TABLES": False,
+                "ON_COMMIT_ROBUST": False,
+            }
+        ),
+        CaptureQueriesContext(connections[alias]) as queries,
+    ):
+        widget = Widget.objects.create(name="provisioned")
+    test.assertEqual(len(queries), 1)
+    test.assertTrue(queries[0]["sql"].startswith("INSERT"))
+    return widget
 
 
 # --------------------------------------------------------------------------- #
@@ -148,6 +187,12 @@ class TestPostgresTableResolutionWithoutPrivilege(PostgresRestrictedRoleTestCase
     AWESOME_AUDIT_LOG={**AWESOME_AUDIT_LOG, "DATABASE_ALIAS": "postgres_append_only"}
 )
 class TestPostgresAppendOnlyWrites(PostgresRestrictedRoleTestCase):
+    def test_migration_role_provisions_for_insert_only_runtime(self):
+        _migrate_as_admin("postgres")
+        self._grant_append_only()
+        widget = _write_as_restricted_user(self, "postgres_append_only")
+        self.assertEqual(_admin_log_rows("postgres"), [("insert", str(widget.pk))])
+
     def test_a_role_with_insert_and_nothing_else_records_the_audit_row(self):
         _create_log_table_as_admin("postgres")
         self._grant_append_only()
@@ -238,6 +283,11 @@ class MySQLRestrictedRoleTestCase(TransactionTestCase):
     AWESOME_AUDIT_LOG={**AWESOME_AUDIT_LOG, "DATABASE_ALIAS": "mysql_append_only"}
 )
 class TestMySQLAppendOnlyWrites(MySQLRestrictedRoleTestCase):
+    def test_migration_role_provisions_for_insert_only_runtime(self):
+        _migrate_as_admin("mysql")
+        widget = _write_as_restricted_user(self, "mysql_append_only")
+        self.assertEqual(_admin_log_rows("mysql"), [("insert", str(widget.pk))])
+
     def test_a_role_with_insert_and_nothing_else_records_the_audit_row(self):
         _create_log_table_as_admin("mysql")
 

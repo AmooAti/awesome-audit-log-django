@@ -4,7 +4,7 @@ from django.db import models
 from django.db.models.signals import post_save, pre_delete, pre_save
 from django.dispatch import receiver
 
-from awesome_audit_log.conf import get_setting
+from awesome_audit_log.conf import get_setting, model_is_selected
 from awesome_audit_log.context import audit_is_disabled, get_request_ctx
 from awesome_audit_log.db import (
     log_table_name,
@@ -26,27 +26,10 @@ from awesome_audit_log.utils import (
 )
 
 
-def _matches_model_label(label: str, model_labels) -> bool:
-    for model_label in model_labels or ():
-        if isinstance(model_label, str):
-            app_label, _, model_name = model_label.partition(".")
-            if f"{app_label}.{model_name.lower()}" == label:
-                return True
-    return False
-
-
 def _should_audit_model(model: models.Model) -> bool:
-    if model._meta.app_label == "awesome_audit_log":
-        return False
-    if not get_setting("ENABLED"):
-        return False
-    if audit_is_disabled():
-        return False
-    label = model._meta.label_lower
-    if _matches_model_label(label, get_setting("NOT_AUDIT_MODELS")):
-        return False
-    models_opt = get_setting("AUDIT_MODELS")
-    return models_opt == "all" or _matches_model_label(label, models_opt)
+    return (
+        get_setting("ENABLED") and not audit_is_disabled() and model_is_selected(model)
+    )
 
 
 def _is_raw_fixture_load(raw: bool) -> bool:

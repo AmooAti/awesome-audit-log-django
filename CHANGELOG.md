@@ -11,6 +11,12 @@ Releases before 1.3.0 predate this file; see the git history for those.
 
 ### Added
 
+- Set `AUTO_CREATE_TABLES=False` to prepare audit tables during `migrate`
+  and use restricted runtime roles. The default keeps automatic first-write
+  creation and repair.
+- A bundled Django migration upgrades legacy audit timestamps and missing
+  context columns on SQLite, PostgreSQL and MySQL. Writes can also restore
+  missing optional columns and retry once. See the [upgrade guide](MIGRATION_GUIDE.md).
 - Django system checks validate audit settings, database aliases, and model labels
   without opening database connections.
 

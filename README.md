@@ -9,7 +9,9 @@ Django audit logging with separate history tables for each model and source data
 
 A per-model log table (instead of one shared audit table) keeps writes cheap, makes per-model queries fast, and lets you truncate or archive a single model's history in isolation. Logs can live in your default database or a dedicated one.
 
-Configure the business models you want audited. The package creates their audit tables automatically when it first needs to write an audit record.
+Configure the business models you want audited. The package creates audit tables
+automatically on first write by default. Deployments with restricted database
+roles can [prepare them during migration](#restricted-database-roles).
 
 ## Compatible With
 
@@ -23,6 +25,9 @@ Configure the business models you want audited. The package creates their audit 
 
 - **Databases**: SQLite, PostgreSQL, and MySQL. Django 6.1 requires SQLite 3.37+, PostgreSQL 15+, or MySQL 8.4+, depending on the backend in use.
 - **Celery**: optional, for async logging
+
+MariaDB is currently unsupported. In testing, MariaDB 11.4 rejected the
+timestamp format used for audit inserts, leaving gaps in the history.
 
 ## Installation
 
@@ -48,6 +53,8 @@ All settings live under the `AWESOME_AUDIT_LOG` dict. Defaults are shown below; 
 AWESOME_AUDIT_LOG = {
     "ENABLED": True,
     "DATABASE_ALIAS": "default",
+    # Set to False to reserve audit table creation and repairs for migrate.
+    "AUTO_CREATE_TABLES": True,
     # PostgreSQL schema for audit tables (defaults to 'public')
     "PG_SCHEMA": None,
     # Log asynchronously via Celery (requires Celery configured in your project)
@@ -142,10 +149,22 @@ still written even if that leaves the diff empty.
 
 ## Table Resolution
 
-An ordinary audit write to an existing table costs one `INSERT`. If the backend
+An ordinary audit write to an existing table costs one `INSERT`. By default, if the backend
 reports a missing table (PostgreSQL `42P01`, MySQL `1146`, SQLite `no such table`),
 the package creates it automatically and retries once. PostgreSQL and SQLite
 use savepoints to protect an open Django transaction during the insert attempts.
+
+**Upgrading existing tables.** Run `python manage.py migrate` as usual. The
+package migration upgrades legacy timestamps and adds missing context columns
+while preserving history. For a separate audit database, also run
+`python manage.py migrate awesome_audit_log --database=audit`, replacing
+`audit` with your configured alias. No application-defined audit models or
+migrations are needed. See the [upgrade guide](MIGRATION_GUIDE.md) for a
+preview command and deployment requirements.
+
+With `AUTO_CREATE_TABLES=True`, if an older audit table lacks optional context columns,
+the package adds those columns and retries once. Startup and successful writes
+do no schema inspection.
 
 When several workers need the same new table, PostgreSQL and MySQL coordinate
 creation with a database lock specific to that table. PostgreSQL releases the
@@ -176,8 +195,23 @@ from awesome_audit_log.db import reset_table_cache
 reset_table_cache()
 ```
 
-Recovery is automatic even if you forget (the next write recreates the table), but
-clearing keeps the behaviour explicit.
+The default mode recreates dropped tables on the next write. With
+`AUTO_CREATE_TABLES=False`, rerun `migrate` to restore them.
+
+### Restricted database roles
+
+If the application can insert audit rows but only the deployment role can
+change tables, set `AWESOME_AUDIT_LOG["AUTO_CREATE_TABLES"] = False` for
+deployments, application processes and Celery workers. Run
+`python manage.py migrate` with the deployment role. Django prepares the
+selected histories even when there are no new migrations. Repeat this when
+adding models or database aliases. No audit model or migration files are
+needed in your project.
+
+At runtime, this mode issues no audit schema changes. A missing table or
+column produces an error naming the table and migration command. The usual
+`ON_COMMIT_ROBUST` policy applies. See the [deployment guide](MIGRATION_GUIDE.md#restricted-database-roles)
+for the order of operations and example grants.
 
 ## Transactions and Multiple Databases
 
@@ -203,8 +237,8 @@ log_table_name("orders", "warehouse")  # orders__warehouse_5edf38ba45f8b990_log
 **Upgrading a multi-database installation.** Keep the old `<table>_log` for
 historical queries. Older rows have no source alias, so the package leaves them
 in place. Update reports for non-default sources to read the new tables from
-the first write after upgrade. The package creates them automatically, so the
-audit role needs permission to create them. No manual models or tables are required.
+the first write after upgrade. The package creates them automatically using
+the runtime role by default or the deployment role with `AUTO_CREATE_TABLES=False`.
 
 If using Celery, upgrade all workers before producers. New jobs carry the source
 alias. Already queued jobs without it still write to the original table.
@@ -377,9 +411,8 @@ CELERY_BROKER_URL = "redis://localhost:6379/0"
 AWESOME_AUDIT_LOG = {"ASYNC": True}
 ```
 
-Timestamps (`created_at`) are captured at event time, not at insert time, so they stay
-accurate even with async delays. See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) if you're
-upgrading from a version prior to 1.0.0.
+Timestamps (`created_at`) are captured at event time, so they stay accurate even
+with async delays.
 
 ## Entry Point Detection
 
@@ -406,4 +439,5 @@ poetry run ruff format --check awesome_audit_log tests
 
 Start PostgreSQL and MySQL with `docker compose up -d --wait` to run the full suite.
 The integration suites skip unavailable database services locally. CI treats an
-unavailable database as a test failure.
+unavailable database as a test failure. See [Contributing](CONTRIBUTING.md) for
+the database matrix and commands for running individual suites.

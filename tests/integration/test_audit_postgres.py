@@ -250,7 +250,9 @@ class TestAuditPostgreSQL(TransactionTestCase):
         with conn.cursor() as cursor:
             for schema in ("public", OFF_PATH_SCHEMA_SQL):
                 cursor.execute(
-                    f"CREATE TABLE {schema}.widget_log (created_at TIMESTAMPTZ DEFAULT NOW())"
+                    f"CREATE TABLE {schema}.widget_log (id BIGSERIAL PRIMARY KEY, "
+                    "action VARCHAR(10), object_pk TEXT, before JSONB, after JSONB, "
+                    "changes JSONB, created_at TIMESTAMPTZ DEFAULT NOW())"
                 )
 
         with self.settings(

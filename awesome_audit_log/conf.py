@@ -3,6 +3,8 @@ from django.conf import settings
 DEFAULTS = {
     "ENABLED": True,
     "DATABASE_ALIAS": "default",
+    # False reserves table creation and schema repairs for Django's migrate command.
+    "AUTO_CREATE_TABLES": True,
     # PostgreSQL schema for audit tables (defaults to 'public')
     "PG_SCHEMA": None,
     # Enable async logging with Celery (requires Celery to be installed and configured)
@@ -41,3 +43,22 @@ def get_audit_settings():
 
 def get_setting(key):
     return get_audit_settings().get(key, DEFAULTS[key])
+
+
+def _matches_model_label(label: str, model_labels) -> bool:
+    for model_label in model_labels or ():
+        if isinstance(model_label, str):
+            app_label, _, model_name = model_label.partition(".")
+            if f"{app_label}.{model_name.lower()}" == label:
+                return True
+    return False
+
+
+def model_is_selected(model) -> bool:
+    if model._meta.app_label == "awesome_audit_log":
+        return False
+    label = model._meta.label_lower
+    if _matches_model_label(label, get_setting("NOT_AUDIT_MODELS")):
+        return False
+    models_opt = get_setting("AUDIT_MODELS")
+    return models_opt == "all" or _matches_model_label(label, models_opt)

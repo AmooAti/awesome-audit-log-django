@@ -59,6 +59,7 @@ class TestAuditSystemChecks(SimpleTestCase):
             ("DATABASE_ALIAS", []),
             ("DATABASE_ALIAS", ""),
             ("CAPTURE_HTTP", "False"),
+            ("AUTO_CREATE_TABLES", "False"),
             ("DISABLE_ON_RAW_SAVE", 1),
             ("ON_COMMIT_ROBUST", None),
             ("PG_SCHEMA", ["public"]),

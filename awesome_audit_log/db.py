@@ -4,9 +4,11 @@ from abc import ABC, abstractmethod
 from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db import DEFAULT_DB_ALIAS, connections, models, router, transaction
 from django.db.utils import ConnectionDoesNotExist, OperationalError
 
+from awesome_audit_log import schema_v1
 from awesome_audit_log.conf import get_setting
 
 logger = logging.getLogger(__name__)
@@ -152,15 +154,16 @@ class AuditDBIsNotAvailable(Exception):
     pass
 
 
-class LogTableMissing(Exception):
-    """An INSERT reported that the log table does not exist.
+class LogSchemaMissing(Exception):
+    """An INSERT reported a missing audit table or column.
 
     ``pending`` holds the statements that still need to run so a retry after
-    ``CREATE TABLE`` does not replay rows that already landed.
+    a schema upgrade does not replay rows that already landed.
     """
 
-    def __init__(self, pending):
+    def __init__(self, pending, *, column):
         super().__init__()
+        self.column = column
         self.pending = pending
 
 
@@ -171,18 +174,15 @@ class AbstractDatabaseVendor(ABC):
         self.connection = connection
 
     @abstractmethod
-    def _get_json_type(self) -> str:
-        """Return the JSON type for this vendor."""
-        pass
-
-    @abstractmethod
     def get_table_exist_query(self, table_name: str) -> tuple[str, tuple]:
         """Return a SQL statement to check if a table exists."""
         pass
 
-    @abstractmethod
     def get_create_table_sql(self, table_name: str) -> str:
-        """Return a SQL statement to create a new table."""
+        return schema_v1.create_sql(self, table_name)
+
+    @abstractmethod
+    def is_undefined_column_error(self, exc: BaseException) -> bool:
         pass
 
     def creation_cursor(self, connection, table_name: str):
@@ -209,6 +209,11 @@ class AbstractDatabaseVendor(ABC):
 
 
 class PostgresDatabaseVendor(AbstractDatabaseVendor):
+    backend = "postgresql"
+
+    def is_undefined_column_error(self, exc: BaseException) -> bool:
+        return any(_sqlstate(err) == "42703" for err in _exception_chain(exc))
+
     @contextmanager
     def creation_cursor(self, connection, table_name: str):
         # IF NOT EXISTS alone can race on the catalog entries for BIGSERIAL.
@@ -219,9 +224,6 @@ class PostgresDatabaseVendor(AbstractDatabaseVendor):
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [key]
             )
             yield cursor
-
-    def _get_json_type(self) -> str:
-        return "JSONB"
 
     def _get_schema(self) -> str:
         """Get the schema from settings or default to 'public'."""
@@ -252,32 +254,13 @@ class PostgresDatabaseVendor(AbstractDatabaseVendor):
             _sqlstate(err) == _PG_UNDEFINED_TABLE for err in _exception_chain(exc)
         )
 
-    def get_create_table_sql(self, table_name: str) -> str:
-        json_type = self._get_json_type()
-        full_table_name = self.format_table_name(table_name)
-        create_sql = f"""
-                   CREATE TABLE IF NOT EXISTS {full_table_name} (
-                       id BIGSERIAL PRIMARY KEY,
-                       action VARCHAR(10) NOT NULL,
-                       object_pk TEXT NOT NULL,
-                       before {json_type},
-                       after {json_type},
-                       changes {json_type},
-                       entry_point VARCHAR(20),
-                       route TEXT,
-                       path TEXT,
-                       method VARCHAR(10),
-                       ip TEXT,
-                       user_id BIGINT,
-                       user_name TEXT,
-                       user_agent TEXT,
-                       created_at TIMESTAMPTZ NOT NULL
-                   );
-                   """
-        return create_sql
-
 
 class MySQlDatabaseVendor(AbstractDatabaseVendor):
+    backend = "mysql"
+
+    def is_undefined_column_error(self, exc: BaseException) -> bool:
+        return any(err.args and err.args[0] == 1054 for err in _exception_chain(exc))
+
     @contextmanager
     def creation_cursor(self, connection, table_name: str):
         # Named locks are server-wide and limited to 64 characters. Different
@@ -298,9 +281,6 @@ class MySQlDatabaseVendor(AbstractDatabaseVendor):
                 yield cursor
             finally:
                 cursor.execute("SELECT RELEASE_LOCK(%s)", [key])
-
-    def _get_json_type(self) -> str:
-        return "JSON"
 
     def get_table_exist_query(self, table_name: str) -> tuple[str, tuple]:
         # MySQL offers no privilege-independent catalog: information_schema and
@@ -323,37 +303,23 @@ class MySQlDatabaseVendor(AbstractDatabaseVendor):
                 return True
         return False
 
-    def get_create_table_sql(self, table_name: str) -> str:
-        json_type = self._get_json_type()
-        t = self.parse_table_strings(table_name)
-        create_sql = f"""
-                   CREATE TABLE IF NOT EXISTS {t} (
-                       `id` BIGINT AUTO_INCREMENT PRIMARY KEY,
-                       `action` VARCHAR(10) NOT NULL,
-                       `object_pk` TEXT NOT NULL,
-                       `before` {json_type},
-                       `after` {json_type},
-                       `changes` {json_type},
-                       `entry_point` VARCHAR(20),
-                       `route` TEXT,
-                       `path` TEXT,
-                       `method` VARCHAR(10),
-                       `ip` TEXT,
-                       `user_id` BIGINT,
-                       `user_name` TEXT,
-                       `user_agent` TEXT,
-                       `created_at` TIMESTAMP NOT NULL
-                   ) ENGINE=InnoDB;
-                   """
-        return create_sql
-
     def parse_table_strings(self, table_name: str) -> str:
-        return f"`{table_name}`"
+        return "`" + table_name.replace("`", "``") + "`"
 
 
 class SQLiteDatabaseVendor(AbstractDatabaseVendor):
-    def _get_json_type(self) -> str:
-        return "TEXT"
+    backend = "sqlite"
+
+    def format_table_name(self, table_name: str) -> str:
+        if re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", table_name):
+            return table_name
+        return '"' + table_name.replace('"', '""') + '"'
+
+    def is_undefined_column_error(self, exc: BaseException) -> bool:
+        return (
+            isinstance(exc, OperationalError)
+            and "has no column named" in str(exc).lower()
+        )
 
     def get_table_exist_query(self, table_name: str) -> tuple[str, tuple]:
         query = """
@@ -370,29 +336,6 @@ class SQLiteDatabaseVendor(AbstractDatabaseVendor):
             isinstance(err, OperationalError) and "no such table" in str(err).lower()
             for err in _exception_chain(exc)
         )
-
-    def get_create_table_sql(self, table_name: str) -> str:
-        json_type = self._get_json_type()
-        create_sql = f"""
-                   CREATE TABLE IF NOT EXISTS {table_name} (
-                       id INTEGER PRIMARY KEY AUTOINCREMENT,
-                       action TEXT NOT NULL,
-                       object_pk TEXT NOT NULL,
-                       before {json_type},
-                       after {json_type},
-                       changes {json_type},
-                       entry_point TEXT,
-                       route TEXT,
-                       path TEXT,
-                       method TEXT,
-                       ip TEXT,
-                       user_id INTEGER,
-                       user_name TEXT,
-                       user_agent TEXT,
-                       created_at TEXT NOT NULL
-                   );
-                   """
-        return create_sql
 
 
 _VENDOR_CLASSES = {
@@ -422,22 +365,7 @@ def _write_connection(connection):
 
 
 class AuditDatabaseManager:
-    LOG_COLUMNS = [
-        "action",
-        "object_pk",
-        "before",
-        "after",
-        "changes",
-        "entry_point",
-        "route",
-        "path",
-        "method",
-        "ip",
-        "user_id",
-        "user_name",
-        "user_agent",
-        "created_at",
-    ]
+    LOG_COLUMNS = schema_v1.LOG_COLUMNS
 
     def __init__(self):
         self._connection = None
@@ -459,12 +387,9 @@ class AuditDatabaseManager:
         with self._vendor.creation_cursor(connection, log_table) as cursor:
             cursor.execute(create_sql)
 
-    def _get_vendor_for_connection(self):
-        return _vendor_for(self._connection)
-
     def _adopt(self, connection):
         self._connection = connection
-        self._vendor = self._get_vendor_for_connection()
+        self._vendor = _vendor_for(connection)
 
     def _get_connection(self):
         if self._connection is not None:
@@ -537,7 +462,7 @@ class AuditDatabaseManager:
             log_table_name(model._meta.db_table, alias)
         )
         key = self._cache_key(connection, log_table)
-        if key in _TABLE_CACHE:
+        if not get_setting("AUTO_CREATE_TABLES") or key in _TABLE_CACHE:
             return log_table
 
         with _write_connection(connection) as writer:
@@ -606,12 +531,22 @@ class AuditDatabaseManager:
         with _write_connection(connection) as writer:
             try:
                 self._attempt_insert(writer, statements)
-            except LogTableMissing as missing:
+            except LogSchemaMissing as missing:
                 _TABLE_CACHE.discard(key)
-                self._create_log_table(writer, log_table)
+                if not get_setting("AUTO_CREATE_TABLES"):
+                    raise ImproperlyConfigured(
+                        f"Audit table {self._vendor.format_table_name(log_table)} "
+                        f"is missing or outdated. Run 'python manage.py migrate "
+                        f"--database={connection.alias}' with the migration role "
+                        "and AUTO_CREATE_TABLES=False."
+                    ) from missing.__cause__
+                if missing.column:
+                    schema_v1.repair_columns(writer, self._vendor, log_table)
+                else:
+                    self._create_log_table(writer, log_table)
                 try:
                     self._attempt_insert(writer, missing.pending)
-                except LogTableMissing as still_missing:
+                except LogSchemaMissing as still_missing:
                     raise still_missing.__cause__ or still_missing
         _TABLE_CACHE.add(key)
 
@@ -623,8 +558,9 @@ class AuditDatabaseManager:
         try:
             with transaction.atomic(using=connection.alias, savepoint=True):
                 self._execute(connection, statements)
-        except LogTableMissing as missing:
-            raise LogTableMissing(statements) from missing
+        except LogSchemaMissing as missing:
+            missing.pending = statements
+            raise
 
     def _execute(self, connection, statements):
         with connection.cursor() as cursor:
@@ -633,7 +569,11 @@ class AuditDatabaseManager:
                     cursor.execute(sql, values)
                 except Exception as exc:
                     if self._vendor.is_undefined_table_error(exc):
-                        raise LogTableMissing(statements[index:]) from exc
+                        raise LogSchemaMissing(
+                            statements[index:], column=False
+                        ) from exc
+                    if self._vendor.is_undefined_column_error(exc):
+                        raise LogSchemaMissing(statements[index:], column=True) from exc
                     raise
 
     def _build_insert_statements(self, connection, log_table: str, payloads: list):

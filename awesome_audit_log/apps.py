@@ -12,9 +12,13 @@ class AwesomeAuditLogConfig(AppConfig):
     verbose_name = "Awesome Audit Log"
 
     def ready(self):
+        from django.db.models.signals import pre_migrate
+
         from .checks import check_audit_settings
+        from .models import provision_audit_tables
 
         register(check_audit_settings, "awesome_audit_log")
+        pre_migrate.connect(provision_audit_tables, sender=self)
         if isinstance(get_audit_settings(), Mapping) and get_setting("ENABLED"):
             from . import signals  # noqa: F401
 
